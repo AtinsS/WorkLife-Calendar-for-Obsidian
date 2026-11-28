@@ -102,6 +102,14 @@ export interface ISettings {
   /** Автоочистка *.sync-conflict-* (Syncthing) при запуске */
   syncConflictCleanupEnabled: boolean;
 
+  // ── LAN sync (phone ⇄ plugin, direct) ──
+  /** Server on/off. */
+  lanSyncEnabled?: boolean;
+  /** TCP port for the LAN sync server. */
+  lanSyncPort?: number;
+  /** Bearer token the phone must present. */
+  lanSyncToken?: string;
+
   // Notification settings
   notificationsEnabled: boolean;
   reminderMinutesBefore: number;
@@ -322,6 +330,10 @@ export const defaultSettings = Object.freeze({
 
   syncToVault: true,
   syncConflictCleanupEnabled: true,
+
+  lanSyncEnabled: false,
+  lanSyncPort: 27123,
+  lanSyncToken: "",
 
   notificationsEnabled: false,
   reminderMinutesBefore: 5,
@@ -959,6 +971,8 @@ export class CalendarSettingsTab extends PluginSettingTab {
       icon: "hard-drive",
     });
     this.addSyncConflictCleanupSetting(vaultCard);
+
+    this.addLanSyncSettings(sync);
 
     this.addGitHubGistSettings(sync);
 
@@ -2279,6 +2293,81 @@ export class CalendarSettingsTab extends PluginSettingTab {
           await this.plugin.writeOptions({ syncConflictCleanupEnabled: value });
         });
       });
+  }
+
+  /** LAN sync server — direct phone ⇄ plugin channel (desktop only). */
+  addLanSyncSettings(container: HTMLElement): void {
+    const card = this.section(container, {
+      title: tRaw("settings.sync.sectionLan"),
+      desc: tRaw("settings.sync.sectionLanDesc"),
+      icon: "wifi",
+    });
+
+    new Setting(card)
+      .setName(tRaw("settings.sync.lanEnabled"))
+      .setDesc(tRaw("settings.sync.lanEnabledDesc"))
+      .addToggle((toggle) => {
+        toggle.setValue(!!this.plugin.options.lanSyncEnabled);
+        toggle.onChange(async (value) => {
+          await this.plugin.writeOptions({ lanSyncEnabled: value });
+          this.render();
+        });
+      });
+
+    if (!this.plugin.options.lanSyncEnabled) return;
+
+    new Setting(card)
+      .setName(tRaw("settings.sync.lanPort"))
+      .setDesc(tRaw("settings.sync.lanPortDesc"))
+      .addText((text) => {
+        text
+          .setPlaceholder("27123")
+          .setValue(String(this.plugin.options.lanSyncPort ?? 27123))
+          .onChange(async (value) => {
+            const port = parseInt(value, 10);
+            if (Number.isFinite(port) && port > 0 && port < 65536) {
+              await this.plugin.writeOptions({ lanSyncPort: port });
+            }
+          });
+        text.inputEl.type = "number";
+        text.inputEl.addClass("mcp-input-sm");
+      });
+
+    new Setting(card)
+      .setName(tRaw("settings.sync.lanToken"))
+      .setDesc(tRaw("settings.sync.lanTokenDesc"))
+      .addText((text) => {
+        text
+          .setPlaceholder("…")
+          .setValue(this.plugin.options.lanSyncToken || "")
+          .onChange(async (value) => {
+            await this.plugin.writeOptions({ lanSyncToken: value.trim() });
+          });
+        text.inputEl.type = "text";
+        text.inputEl.addClass("mcp-input-xl");
+      })
+      .addButton((btn) => {
+        btn.setButtonText(tRaw("settings.sync.lanTokenGenerate")).onClick(async () => {
+          const bytes = new Uint8Array(16);
+          (globalThis.crypto ?? ({} as Crypto)).getRandomValues?.(bytes);
+          const token = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+          await this.plugin.writeOptions({ lanSyncToken: token });
+          this.render();
+        });
+      });
+
+    const status = this.plugin.lanSync?.getStatus();
+    if (status?.running) {
+      this.note(card, tRaw("settings.sync.lanRunning"), "wl-settings-note");
+      for (const url of status.urls ?? []) {
+        const row = this.note(card, url, "wl-settings-note");
+        row.style.fontFamily = "monospace";
+        row.style.userSelect = "all";
+      }
+    } else if (status?.error) {
+      this.note(card, `${tRaw("settings.sync.lanError")}: ${status.error}`, "wl-settings-note");
+    }
+    this.note(card, tRaw("settings.sync.lanHowTo"), "wl-settings-note");
   }
 
   addGitHubGistSettings(container: HTMLElement): void {

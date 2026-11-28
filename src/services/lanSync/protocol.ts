@@ -1,0 +1,184 @@
+/**
+ * LAN-sync wire protocol v1 (phone ⇄ Obsidian plugin).
+ *
+ * The wire format mirrors the calendar-data collections the app's sync layer
+ * (syncService/merge) already operates on — the channel replaces the files,
+ * the record-level merge rules stay the same.
+ *
+ * Endpoints (all require `Authorization: Bearer <token>`):
+ *   GET  /wl-sync/v1/hello  — auth probe + capability info
+ *   GET  /wl-sync/v1/state  — full state snapshot (push-less pull)
+ *   POST /wl-sync/v1/sync   — push client state + removedIds, get merged state
+ *
+ * Merge semantics (per collection kind):
+ *   records — tombstone-aware record merge: newer `updatedAt` wins (ties →
+ *             server), tombstone drops the record unless edited after the
+ *             deletion (resurrect), explicit removedIds create tombstones;
+ *   unions  — union by id, ties → server copy;
+ *   strings — set union (income categories);
+ *   months  — per month key, newer `updatedAt` (ISO) wins.
+ *
+ * Reserved for a future revision (not in schema 1): shared settings keys and
+ * ICS subscription lists.
+ */
+
+/** Wire record: id + optional timestamps; other fields travel as-is. */
+export type WireRecord = { id: string; updatedAt?: number; createdAt?: number } & Record<
+  string,
+  unknown
+>;
+
+export interface Tombstone {
+  id: string;
+  deletedAt: number;
+  /** Collection name the deleted record lived in. */
+  module: string;
+}
+
+/** Tombstone-aware collections (merge by updatedAt, deletions matter). */
+export const RECORD_COLLECTIONS = [
+  "tasks",
+  "projects",
+  "timeLogs",
+  "checklists",
+  "kanbanBoards",
+  "habits",
+  "habitLogs",
+] as const;
+export type RecordCollectionName = (typeof RECORD_COLLECTIONS)[number];
+
+/** Union-by-id collections (no deletion channel). */
+export const UNION_COLLECTIONS = ["customEvents", "expenseCategories", "manualIncomes"] as const;
+export type UnionCollectionName = (typeof UNION_COLLECTIONS)[number];
+
+export const SYNC_SCHEMA = 1;
+
+export interface SyncState {
+  schema: typeof SYNC_SCHEMA;
+  /** Server/client generation time (epoch ms) — informational. */
+  generatedAt: number;
+  records: Record<RecordCollectionName, WireRecord[]>;
+  unions: Record<UnionCollectionName, WireRecord[]>;
+  incomeCategories: string[];
+  /** Month key "YYYY-MM" → month payload (any shape, merged by updatedAt). */
+  financeMonths: Record<string, Record<string, unknown>>;
+  tombstones: Tombstone[];
+}
+
+/** Explicit deletions pushed along with the state (record collections only). */
+export type RemovedIds = Partial<Record<RecordCollectionName, string[]>>;
+
+export interface SyncRequestBody {
+  schema: number;
+  /** Partial push — only the collections the client changed travel. */
+  state: Partial<SyncState>;
+  removedIds?: RemovedIds;
+  client?: { name?: string; version?: string };
+}
+
+export interface SyncResponseBody {
+  schema: number;
+  /** Fully merged state — the client MUST adopt it as its new local baseline. */
+  state: SyncState;
+  generatedAt: number;
+}
+
+export interface HelloResponse {
+  ok: true;
+  schema: number;
+  server: "worklife-obsidian";
+  /** Plugin version (informational). */
+  version?: string;
+}
+
+export interface LanErrorResponse {
+  ok: false;
+  error: string;
+}
+
+export const LAN_PREFIX = "/wl-sync/v1";
+export const LAN_PATH_HELLO = `${LAN_PREFIX}/hello`;
+export const LAN_PATH_STATE = `${LAN_PREFIX}/state`;
+export const LAN_PATH_SYNC = `${LAN_PREFIX}/sync`;
+
+/** Timestamp accessors — keep in sync with the app's syncService.ts. */
+const num = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) ? v : undefined;
+
+export const RECORD_TS: Record<RecordCollectionName, (r: WireRecord) => number> = {
+  tasks: (r) => num(r.updatedAt) ?? num(r.createdAt) ?? 0,
+  projects: (r) => num(r.updatedAt) ?? num(r.createdAt) ?? 0,
+  timeLogs: (r) => num(r.endTime) ?? num(r.startTime) ?? num(r.updatedAt) ?? 0,
+  checklists: (r) => num(r.updatedAt) ?? 0,
+  kanbanBoards: (r) => num(r.updatedAt) ?? num(r.createdAt) ?? 0,
+  habits: (r) => num(r.updatedAt) ?? num(r.createdAt) ?? 0,
+  habitLogs: (r) => num(r.completedAt) ?? num(r.updatedAt) ?? 0,
+};
+
+export function emptyState(now = Date.now()): SyncState {
+  return {
+    schema: SYNC_SCHEMA,
+    generatedAt: now,
+    records: {
+      tasks: [],
+      projects: [],
+      timeLogs: [],
+      checklists: [],
+      kanbanBoards: [],
+      habits: [],
+      habitLogs: [],
+    },
+    unions: { customEvents: [], expenseCategories: [], manualIncomes: [] },
+    incomeCategories: [],
+    financeMonths: {},
+    tombstones: [],
+  };
+}
+
+/** True when `v` looks like a SyncState (shape check, not a validator). */
+export function isSyncState(v: unknown): v is SyncState {
+  if (!v || typeof v !== "object") return false;
+  const s = v as Partial<SyncState>;
+  return (
+    s.schema === SYNC_SCHEMA &&
+    !!s.records &&
+    typeof s.records === "object" &&
+    !!s.unions &&
+    typeof s.unions === "object" &&
+    Array.isArray(s.tombstones)
+  );
+}
+
+/**
+ * True when `v` is a valid push patch: a partial state where present
+ * collections are objects/arrays. The client pushes ONLY the collections it
+ * changed — the server merges with defaults for the rest.
+ */
+export function isStatePatch(v: unknown): v is Partial<SyncState> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const s = v as Record<string, unknown>;
+  const objOfArrays = (x: unknown): boolean =>
+    !!x && typeof x === "object" && !Array.isArray(x) &&
+    Object.values(x as Record<string, unknown>).every((v2) => Array.isArray(v2));
+  if (s.records !== undefined && !objOfArrays(s.records)) return false;
+  if (s.unions !== undefined && !objOfArrays(s.unions)) return false;
+  if (s.tombstones !== undefined && !Array.isArray(s.tombstones)) return false;
+  if (s.incomeCategories !== undefined && !Array.isArray(s.incomeCategories)) return false;
+  if (s.financeMonths !== undefined) {
+    if (!s.financeMonths || typeof s.financeMonths !== "object" || Array.isArray(s.financeMonths)) return false;
+  }
+  return true;
+}
+
+/** Constant-time-ish token compare (LAN, single user — plain equality is fine). */
+export function tokenMatches(provided: string | undefined, expected: string): boolean {
+  if (!provided || !expected) return false;
+  return provided === expected;
+}
+
+/** Extract the bearer token from an Authorization header value. */
+export function bearerToken(authHeader: string | undefined): string | undefined {
+  if (!authHeader) return undefined;
+  const m = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  return m ? m[1].trim() : undefined;
+}

@@ -1,0 +1,361 @@
+/**
+ * LAN-sync HTTP server (desktop Obsidian only).
+ *
+ * Runs inside the plugin: the phone connects directly (LAN / Tailscale),
+ * exchanges a state snapshot and gets back the record-level merged result.
+ * Auth: `Authorization: Bearer <token>` on every request.
+ *
+ * Endpoints (see ./protocol.ts):
+ *   GET  /wl-sync/v1/hello
+ *   GET  /wl-sync/v1/state
+ *   POST /wl-sync/v1/sync
+ *
+ * Node builtins (`http`, `crypto`) are lazily required — the plugin also
+ * loads on Obsidian mobile where they don't exist.
+ */
+
+import type CalendarPlugin from "../../main";
+import {
+  LAN_PATH_HELLO,
+  LAN_PATH_STATE,
+  LAN_PATH_SYNC,
+  RECORD_COLLECTIONS,
+  RECORD_TS,
+  SYNC_SCHEMA,
+  bearerToken,
+  isStatePatch,
+  isSyncState,
+  tokenMatches,
+  type HelloResponse,
+  type LanErrorResponse,
+  type RemovedIds,
+  type SyncRequestBody,
+  type SyncResponseBody,
+  type SyncState,
+  type Tombstone,
+} from "./protocol";
+import {
+  buildBaseIndex,
+  inferDeletionTombstones,
+  mergeStates,
+  pruneTombstones,
+  unionTombstones,
+} from "./recordMerge";
+import { readStateFromStores, applyStateToStores } from "./stateCodec";
+
+const MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MB — full state of a big vault
+
+export interface LanSyncServerStatus {
+  running: boolean;
+  port: number;
+  error?: string;
+  lastSyncAt?: number;
+  /** Phone-connectable URLs: http://<lan-ip>:<port> (plus localhost). */
+  urls?: string[];
+}
+
+interface HttpLike {
+  createServer(handler: (req: ReqLike, res: ResLike) => void): { listen(port: number, cb: () => void): void; close(cb?: () => void): void };
+}
+interface ReqLike {
+  method?: string;
+  url?: string;
+  headers: Record<string, string | string[] | undefined>;
+  on(ev: "data", cb: (chunk: Buffer) => void): void;
+  on(ev: "end", cb: () => void): void;
+}
+interface ResLike {
+  statusCode: number;
+  setHeader(k: string, v: string): void;
+  end(body?: string): void;
+}
+
+export class LanSyncServer {
+  private server: { listen(port: number, cb: () => void): void; close(cb?: () => void): void } | null = null;
+  private status: LanSyncServerStatus = { running: false, port: 0 };
+
+  constructor(private plugin: CalendarPlugin) {
+    this.loadBookkeeping();
+  }
+
+  getStatus(): LanSyncServerStatus {
+    return { ...this.status, urls: this.status.running ? LanSyncServer.lanUrls(this.status.port) : undefined };
+  }
+
+  /**
+   * Phone-connectable URLs: every non-internal IPv4 of this machine.
+   * Lazy-requires `os` (desktop only).
+   */
+  static lanUrls(port: number): string[] {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const os = require("os") as typeof import("os");
+      const out: string[] = [];
+      const nets = os.networkInterfaces();
+      for (const list of Object.values(nets)) {
+        for (const net of list ?? []) {
+          if (net.family === "IPv4" && !net.internal) {
+            out.push(`http://${net.address}:${port}`);
+          }
+        }
+      }
+      return out.length ? out : [`http://127.0.0.1:${port}`];
+    } catch {
+      return [`http://127.0.0.1:${port}`];
+    }
+  }
+
+  /** Start listening. Resolves when the socket is bound. */
+  async start(port: number, token: string): Promise<void> {
+    this.stop();
+    if (!token) {
+      this.status = { running: false, port, error: "no-token" };
+      throw new Error("LAN sync: токен не задан");
+    }
+    // Desktop only — Node builtins are absent on Obsidian mobile.
+    // Lazy require keeps the module loadable everywhere.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const http = require("http") as HttpLike;
+    this.status = { running: false, port };
+
+    const server = http.createServer((req, res) => {
+      void this.handle(req, res, token);
+    });
+    this.server = server;
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (e: Error) => {
+        this.server = null;
+        this.status = { running: false, port, error: e.message };
+        reject(e);
+      };
+      try {
+        server.listen(port, () => {
+          this.status = { running: true, port };
+          resolve();
+        });
+        // listen errors surface on the server object in node http
+        (server as unknown as { on?: (ev: string, cb: (e: Error) => void) => void }).on?.(
+          "error",
+          onError,
+        );
+      } catch (e) {
+        onError(e instanceof Error ? e : new Error(String(e)));
+      }
+    });
+  }
+
+  stop(): void {
+    if (this.server) {
+      try {
+        this.server.close();
+      } catch {
+        /* already closed */
+      }
+      this.server = null;
+    }
+    this.status = { running: false, port: this.status.port };
+  }
+
+  // ── request handling (kept side-effect-free except merge/apply) ──
+
+  private async handle(req: ReqLike, res: ResLike, token: string): Promise<void> {
+    const url = (req.url ?? "").split("?")[0];
+    const method = (req.method ?? "GET").toUpperCase();
+
+    try {
+      // auth on everything
+      const auth = req.headers.authorization ?? req.headers.Authorization;
+      const provided = bearerToken(
+        Array.isArray(auth) ? auth[0] : (auth as string | undefined),
+      );
+      if (!tokenMatches(provided, token)) {
+        this.send(res, 401, { ok: false, error: "unauthorized" } satisfies LanErrorResponse);
+        return;
+      }
+
+      if (method === "GET" && url === LAN_PATH_HELLO) {
+        const body: HelloResponse = {
+          ok: true,
+          schema: SYNC_SCHEMA,
+          server: "worklife-obsidian",
+          version: this.plugin.manifest?.version,
+        };
+        this.send(res, 200, body);
+        return;
+      }
+
+      if (method === "GET" && url === LAN_PATH_STATE) {
+        const state = this.snapshot();
+        const body: SyncResponseBody = {
+          schema: SYNC_SCHEMA,
+          state,
+          generatedAt: Date.now(),
+        };
+        this.send(res, 200, body);
+        return;
+      }
+
+      if (method === "POST" && url === LAN_PATH_SYNC) {
+        const raw = await this.readBody(req);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          this.send(res, 400, { ok: false, error: "invalid json" } satisfies LanErrorResponse);
+          return;
+        }
+        const body = parsed as SyncRequestBody;
+        if (!body || body.schema !== SYNC_SCHEMA || !isStatePatch(body.state)) {
+          this.send(res, 400, { ok: false, error: "invalid state" } satisfies LanErrorResponse);
+          return;
+        }
+        const result = await this.syncRound(body);
+        this.status.lastSyncAt = Date.now();
+        this.send(res, 200, result);
+        return;
+      }
+
+      this.send(res, 404, { ok: false, error: "not found" } satisfies LanErrorResponse);
+    } catch (e) {
+      // never let a request error take the server (or the plugin) down
+      console.error("[LanSync] request failed:", e);
+      try {
+        this.send(res, 500, {
+          ok: false,
+          error: e instanceof Error ? e.message : String(e),
+        } satisfies LanErrorResponse);
+      } catch {
+        /* socket already gone */
+      }
+    }
+  }
+
+  /**
+   * One sync round: snapshot + inferred plugin deletions + client push →
+   * record-level merge → apply to plugin stores + persist tombstones/base.
+   */
+  private async syncRound(body: SyncRequestBody): Promise<SyncResponseBody> {
+    const now = Date.now();
+    const ours = this.snapshot();
+    const push = body.state;
+    const removedIds: RemovedIds = body.removedIds ?? {};
+
+    // ids that vanished from the plugin state since the last round → deletions
+    const base = this.baseIndex;
+    const inferred: Tombstone[] = [];
+    for (const name of RECORD_COLLECTIONS) {
+      inferred.push(
+        ...inferDeletionTombstones({
+          base: base[name] ?? {},
+          current: ours.records[name] ?? [],
+          pushed: push.records?.[name] ?? [],
+          timestampOf: RECORD_TS[name],
+          module: name,
+          now,
+        }),
+      );
+    }
+
+    const tombstones = pruneTombstones(
+      unionTombstones(unionTombstones(this.tombstones, push.tombstones ?? []), inferred),
+      now,
+    );
+
+    const merged = mergeStates({
+      ours,
+      push,
+      tombstones,
+      removedIds,
+      now,
+    });
+
+    // live stores → debounced saves → calendar-data/ files (Syncthing fallback)
+    await applyStateToStores(merged.state, this.plugin);
+
+    // keep tombstones + base index in memory (no data.json churn on every
+    // round — that would feed Syncthing conflict cycles)
+    this.tombstones = merged.tombstones;
+    this.baseIndex = buildBaseIndex(merged.state);
+    this.saveBookkeeping();
+
+    const body2: SyncResponseBody = {
+      schema: SYNC_SCHEMA,
+      state: { ...merged.state, tombstones: merged.tombstones },
+      generatedAt: now,
+    };
+    return body2;
+  }
+
+  /** Full state snapshot (+ tombstones kept by the server). */
+  private snapshot(): SyncState {
+    const state = readStateFromStores();
+    state.tombstones = this.tombstones;
+    return state;
+  }
+
+  private tombstones: Tombstone[] = [];
+  private baseIndex: Record<string, Record<string, number>> = {};
+
+  /**
+   * Persist merge bookkeeping (tombstones + base index) per vault in
+   * localStorage — survives plugin restarts so plugin-side deletions are
+   * still inferred next round. Not written to the vault: no Syncthing churn.
+   */
+  private storageKey(): string {
+    const base = (this.plugin.app.vault.adapter as { getBasePath?: () => string }).getBasePath?.();
+    return `wl-lan-sync:${base ?? "default"}`;
+  }
+
+  private loadBookkeeping(): void {
+    try {
+      const raw = globalThis.localStorage?.getItem(this.storageKey());
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        tombstones?: Tombstone[];
+        baseIndex?: Record<string, Record<string, number>>;
+      };
+      this.tombstones = parsed.tombstones ?? [];
+      this.baseIndex = parsed.baseIndex ?? {};
+    } catch {
+      /* corrupt or unavailable — start fresh */
+    }
+  }
+
+  private saveBookkeeping(): void {
+    try {
+      globalThis.localStorage?.setItem(
+        this.storageKey(),
+        JSON.stringify({ tombstones: this.tombstones, baseIndex: this.baseIndex }),
+      );
+    } catch {
+      /* best-effort */
+    }
+  }
+
+  private send(res: ResLike, code: number, body: unknown): void {
+    try {
+      res.statusCode = code;
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.end(JSON.stringify(body));
+    } catch {
+      /* socket gone */
+    }
+  }
+
+  private readBody(req: ReqLike): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      req.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > MAX_BODY_BYTES) {
+          reject(new Error("payload too large"));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    });
+  }
+}

@@ -63,6 +63,7 @@ import HelloView from "./components/HelloView.svelte";
 import { NotificationService } from "./services/NotificationService";
 import { checkForPluginUpdate } from "./services/updateCheck";
 import { initGistSync } from "./services/GistSyncService";
+import { LanSyncServer } from "./services/lanSync/server";
 import { refreshAllSubscriptions } from "./services/calendarSubscriptions";
 import { loadCustomEvents, customEventsStore } from "./services/customEvents";
 import AIExtractView from "./views/AIExtractView";
@@ -155,6 +156,7 @@ export default class CalendarPlugin extends Plugin {
   public notificationService: NotificationService;
   private dtwPanel: DateTimeWeather | null = null;
   private dtwContainer: HTMLElement | null = null;
+  public lanSync: LanSyncServer | null = null;
 
   onunload(): void {
     // Destroy global DateTimeWeather panel
@@ -173,6 +175,9 @@ export default class CalendarPlugin extends Plugin {
     void immediateFinanceSave();
     void immediateAnalyticsSave();
     immediateWeightSave();
+
+    this.lanSync?.stop();
+    this.lanSync = null;
 
     if (this.syncReloadTimer) window.clearTimeout(this.syncReloadTimer);
     this.notificationService?.stop();
@@ -677,6 +682,9 @@ export default class CalendarPlugin extends Plugin {
     // Initialize GitHub Gist sync
     initGistSync(this);
 
+    // LAN sync server (phone ⇄ plugin, direct) — desktop only
+    await this.refreshLanSync();
+
     // «Мои события» — из calendar-data/events.json (с миграцией из data.json)
     customEventsStore.set(await loadCustomEvents(this));
 
@@ -1080,6 +1088,30 @@ export default class CalendarPlugin extends Plugin {
     await this.persistOptions();
     if (changes.habitTrackerMode !== undefined || changes.showHabitTracker !== undefined) {
       this.updateHabitRibbonVisibility();
+    }
+    if (
+      changes.lanSyncEnabled !== undefined ||
+      changes.lanSyncPort !== undefined ||
+      changes.lanSyncToken !== undefined
+    ) {
+      await this.refreshLanSync();
+    }
+  }
+
+  /** Start / restart / stop the LAN sync server per settings (desktop only). */
+  async refreshLanSync(): Promise<void> {
+    const enabled = !!this.options.lanSyncEnabled;
+    const token = this.options.lanSyncToken || "";
+    const port = this.options.lanSyncPort || 27123;
+    if (!this.lanSync) this.lanSync = new LanSyncServer(this);
+    if (!enabled) {
+      this.lanSync.stop();
+      return;
+    }
+    try {
+      await this.lanSync.start(port, token);
+    } catch (e) {
+      console.error("[CalendarPlugin] LAN sync server failed to start:", e);
     }
   }
 
