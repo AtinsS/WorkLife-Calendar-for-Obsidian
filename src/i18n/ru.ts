@@ -1048,6 +1048,11 @@ export const ru = {
   kanban: {
     title: "Канбан-доска",
     boards: "Доски",
+    noBoards: "Досок нет",
+    noBoardsHint: "Создайте доску и привяжите её к проекту",
+    createBoard: "Создать доску",
+    pickProject: "Проект",
+    pickProjectHint: "Доска привязывается к проекту — переключение досок идёт по проектам",
     defaultBoard: "Доска по умолчанию",
     setDefault: "Сделать основной",
     unsetDefault: "Основная доска",

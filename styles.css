@@ -9416,6 +9416,14 @@ body.task-view-sidebar-resizing iframe {
   color: var(--mcp-text);
 }
 
+
+/* project tree drag & drop */
+.task-view-sidebar-btn.drop-above { box-shadow: inset 0 2px 0 0 var(--mcp-accent); }
+.task-view-sidebar-btn.drop-below { box-shadow: inset 0 -2px 0 0 var(--mcp-accent); }
+.task-view-sidebar-btn.drop-nest { background: color-mix(in srgb, var(--mcp-accent) 18%, transparent); border-color: var(--mcp-accent); }
+.task-view-sidebar-btn.is-dragging { opacity: 0.4; }
+.task-view-sidebar-caret { font-size: 9px; color: var(--mcp-text-faint); }
+
 .task-view-sidebar-btn.active {
   background: var(--project-color, var(--mcp-accent));
   color: #fff;

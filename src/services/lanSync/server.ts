@@ -15,8 +15,11 @@
  */
 
 import type CalendarPlugin from "../../main";
+import type { TAbstractFile, TFile } from "obsidian";
 import {
   LAN_PATH_HELLO,
+  LAN_PATH_NOTE_CONTENT,
+  LAN_PATH_NOTES,
   LAN_PATH_STATE,
   LAN_PATH_SYNC,
   RECORD_COLLECTIONS,
@@ -25,9 +28,13 @@ import {
   bearerToken,
   isStatePatch,
   isSyncState,
+  normalizeNotePath,
   tokenMatches,
   type HelloResponse,
   type LanErrorResponse,
+  type NoteContentResponse,
+  type NoteListResponse,
+  type NoteMeta,
   type RemovedIds,
   type SyncRequestBody,
   type SyncResponseBody,
@@ -216,6 +223,55 @@ export class LanSyncServer {
         return;
       }
 
+      // ── notes (vault .md files) ──
+      if (method === "GET" && url === LAN_PATH_NOTES) {
+        const body: NoteListResponse = { ok: true, notes: this.listNotes() };
+        this.send(res, 200, body);
+        return;
+      }
+
+      if (url === LAN_PATH_NOTE_CONTENT) {
+        const notePath = normalizeNotePath(new URL(req.url ?? "", "http://x").searchParams.get("path") ?? undefined);
+        if (!notePath) {
+          this.send(res, 400, { ok: false, error: "bad path" } satisfies LanErrorResponse);
+          return;
+        }
+        if (method === "GET") {
+          const note = await this.readNote(notePath);
+          if (!note) {
+            this.send(res, 404, { ok: false, error: "not found" } satisfies LanErrorResponse);
+            return;
+          }
+          const body: NoteContentResponse = { ok: true, ...note };
+          this.send(res, 200, body);
+          return;
+        }
+        if (method === "PUT") {
+          const raw = await this.readBody(req);
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            this.send(res, 400, { ok: false, error: "invalid json" } satisfies LanErrorResponse);
+            return;
+          }
+          const content = (parsed as { content?: unknown })?.content;
+          if (typeof content !== "string") {
+            this.send(res, 400, { ok: false, error: "bad content" } satisfies LanErrorResponse);
+            return;
+          }
+          const note = await this.writeNote(notePath, content);
+          const body: NoteContentResponse = { ok: true, ...note };
+          this.send(res, 200, body);
+          return;
+        }
+        if (method === "DELETE") {
+          const removed = await this.deleteNote(notePath);
+          this.send(res, removed ? 200 : 404, removed ? { ok: true } : { ok: false, error: "not found" });
+          return;
+        }
+      }
+
       this.send(res, 404, { ok: false, error: "not found" } satisfies LanErrorResponse);
     } catch (e) {
       // never let a request error take the server (or the plugin) down
@@ -292,6 +348,54 @@ export class LanSyncServer {
     const state = readStateFromStores();
     state.tombstones = this.tombstones;
     return state;
+  }
+
+  // ── notes (vault .md and .canvas files) ──
+
+  private listNotes(): NoteMeta[] {
+    const files = this.plugin.app.vault
+      .getFiles()
+      .filter((f) => f.extension === "md" || f.extension === "canvas");
+    return files.map((f) => ({
+      path: f.path,
+      mtime: f.stat.mtime,
+      size: f.stat.size,
+      kind: f.extension === "canvas" ? "canvas" : "md",
+    }));
+  }
+
+  private async readNote(path: string): Promise<{ path: string; content: string; mtime: number } | null> {
+    const file = this.plugin.app.vault.getAbstractFileByPath(path) as TFile | null;
+    if (!file || !("stat" in file)) return null;
+    const content = await this.plugin.app.vault.read(file);
+    return { path, content, mtime: file.stat.mtime };
+  }
+
+  private async writeNote(path: string, content: string): Promise<{ path: string; content: string; mtime: number }> {
+    const vault = this.plugin.app.vault;
+    const existing = vault.getAbstractFileByPath(path) as TFile | null;
+    if (existing && "stat" in existing) {
+      await vault.modify(existing, content);
+    } else {
+      // create parent folders if missing
+      const parts = path.split("/");
+      parts.pop();
+      let dir = "";
+      for (const seg of parts) {
+        dir = dir ? `${dir}/${seg}` : seg;
+        if (!vault.getAbstractFileByPath(dir)) await vault.createFolder(dir);
+      }
+      await vault.create(path, content);
+    }
+    const note = await this.readNote(path);
+    return note ?? { path, content, mtime: Date.now() };
+  }
+
+  private async deleteNote(path: string): Promise<boolean> {
+    const file = this.plugin.app.vault.getAbstractFileByPath(path) as TAbstractFile | null;
+    if (!file || !("stat" in file)) return false;
+    await this.plugin.app.vault.trash(file, true);
+    return true;
   }
 
   private tombstones: Tombstone[] = [];

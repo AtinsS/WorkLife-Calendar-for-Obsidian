@@ -4,9 +4,10 @@ import { CustomModal } from "../ui/CustomModal";
 import { tRaw } from "../i18n";
 import { generateId } from "../utils/id";
 import type { IKanbanColumnDef, TaskStatus } from "./types";
-import { DEFAULT_PROJECT_COLORS } from "./types";
+import { DEFAULT_PROJECT_COLORS, boardForProject, projectBoardId } from "./types";
 import {
   kanbanBoards,
+  projects,
   addKanbanBoard,
   updateKanbanBoard,
   removeKanbanBoard,
@@ -34,6 +35,10 @@ const DEFAULT_COL_ICONS = ["📋", "🚀", "⏸", "✅", "❌", "🔥", "💡", 
  */
 export class KanbanBoardModal extends CustomModal {
   private editingBoardId: string | null = null;
+  /** Project-bound board (`proj:<id>`): name/icon mirror the project. */
+  private boundProjectId: string | null = null;
+  /** Create mode: the chosen project (required). */
+  private draftProjectId: string | null = null;
   private draftName = "";
   private draftIcon = "📋";
   private draftColumns: IKanbanColumnDef[] = [];
@@ -54,6 +59,21 @@ export class KanbanBoardModal extends CustomModal {
     this.onDefaultChange = opts?.onDefaultChange;
 
     if (this.editingBoardId) {
+      // project-bound boards: id = proj:<projectId>, name/icon come from the project
+      if (this.editingBoardId.startsWith("proj:")) {
+        this.boundProjectId = this.editingBoardId.slice(5);
+        const proj = get(projects).find((p) => p.id === this.boundProjectId);
+        const existing = boardForProject(
+          get(kanbanBoards),
+          this.boundProjectId,
+          proj?.name ?? "",
+          proj?.icon ?? "",
+        );
+        this.draftName = proj?.name ?? existing.name;
+        this.draftIcon = proj?.icon || existing.icon || "📋";
+        this.draftColumns = existing.columns.map((c) => ({ ...c, statuses: [...c.statuses] }));
+        return;
+      }
       const existing = get(kanbanBoards).find((b) => b.id === this.editingBoardId);
       if (existing) {
         this.draftName = existing.name;
@@ -105,35 +125,41 @@ export class KanbanBoardModal extends CustomModal {
     });
 
     // ── Board name + icon ──
-    const nameRow = this.contentEl.createDiv("kbm-field");
-    nameRow.createEl("label", { text: tRaw("kanban.boardName"), cls: "kbm-label" });
-    const nameInput = nameRow.createEl("input", {
-      cls: "kbm-input",
-      attr: {
-        type: "text",
-        placeholder: tRaw("kanban.boardNamePlaceholder"),
-        maxlength: "60",
-        value: this.draftName,
-      },
-    });
-    nameInput.addEventListener("input", () => {
-      this.draftName = nameInput.value;
-    });
-
-    const iconRow = this.contentEl.createDiv("kbm-field");
-    iconRow.createEl("label", { text: tRaw("kanban.boardIcon"), cls: "kbm-label" });
-    const iconGrid = iconRow.createDiv("kbm-icon-grid");
-    for (const emoji of DEFAULT_COL_ICONS) {
-      const btn = iconGrid.createEl("button", {
-        cls: "kbm-icon-btn" + (emoji === this.draftIcon ? " is-active" : ""),
-        text: emoji,
-        attr: { type: "button" },
+    if (this.boundProjectId || this.editingBoardId) {
+      // project-bound / existing board: name + icon mirror the source (read-only label)
+      const nameRow = this.contentEl.createDiv("kbm-field");
+      nameRow.createEl("label", { text: tRaw("kanban.boardName"), cls: "kbm-label" });
+      nameRow.createEl("div", { text: `${this.draftIcon} ${this.draftName}`, cls: "kbm-static-name" });
+    } else {
+      // create mode: a project is required — the board becomes the project's board
+      const projRow = this.contentEl.createDiv("kbm-field");
+      projRow.createEl("label", { text: tRaw("kanban.pickProject"), cls: "kbm-label" });
+      const sel = projRow.createEl("select", { cls: "kbm-input" });
+      sel.createEl("option", {
+        text: tRaw("kanban.pickProject"),
+        value: "",
+        attr: { selected: this.draftProjectId ? undefined : "selected", disabled: "disabled" },
       });
-      btn.addEventListener("click", () => {
-        this.draftIcon = emoji;
-        iconGrid.querySelectorAll(".kbm-icon-btn").forEach((b) => b.removeClass("is-active"));
-        btn.addClass("is-active");
+      for (const proj of get(projects).filter((p) => !p.archived)) {
+        const taken = get(kanbanBoards).some((b) => b.projectId === proj.id);
+        sel.createEl("option", {
+          text: `${proj.icon || "📁"} ${proj.name}${taken ? " ✓" : ""}`,
+          value: proj.id,
+          attr: this.draftProjectId === proj.id ? { selected: "selected" } : {},
+        });
+      }
+      sel.addEventListener("change", () => {
+        this.draftProjectId = sel.value || null;
+        const proj = get(projects).find((p) => p.id === this.draftProjectId);
+        if (proj) {
+          this.draftName = proj.name;
+          this.draftIcon = proj.icon || "📋";
+        }
+        this.render();
       });
+      if (!this.draftProjectId) {
+        projRow.createDiv({ text: tRaw("kanban.pickProjectHint"), cls: "kbm-hint" });
+      }
     }
 
     // ── Columns ──
@@ -363,21 +389,41 @@ export class KanbanBoardModal extends CustomModal {
 
     if (columns.length === 0) return;
 
-    if (this.editingBoardId) {
-      updateKanbanBoard(this.editingBoardId, {
-        name,
-        icon: this.draftIcon,
-        columns,
-      });
-    } else {
-      const board = addKanbanBoard({
-        name,
-        icon: this.draftIcon,
-        columns,
-        sortOrder: get(kanbanBoards).length,
-      });
-      this.editingBoardId = board.id;
+    // project-bound board (edit of proj:<id>, or create with a chosen project)
+    const pid = this.boundProjectId ?? this.draftProjectId;
+    if (pid) {
+      const existing = get(kanbanBoards).find((b) => b.projectId === pid);
+      if (existing) {
+        updateKanbanBoard(existing.id, {
+          name,
+          icon: this.draftIcon,
+          columns,
+          projectId: pid,
+        });
+        this.editingBoardId = existing.id;
+      } else {
+        const board = addKanbanBoard({
+          id: projectBoardId(pid),
+          name,
+          icon: this.draftIcon,
+          columns,
+          projectId: pid,
+          sortOrder: get(kanbanBoards).length,
+        });
+        this.editingBoardId = board.id;
+      }
+      this.close();
+      return;
     }
+
+    // create without a project is not allowed
+    if (!this.editingBoardId) return;
+
+    updateKanbanBoard(this.editingBoardId, {
+      name,
+      icon: this.draftIcon,
+      columns,
+    });
     this.close();
   }
 
@@ -395,21 +441,15 @@ export class KanbanBoardModal extends CustomModal {
  * Lightweight list modal: pick / manage boards, set default.
  */
 export class KanbanBoardsListModal extends CustomModal {
-  private defaultBoardId: string;
-  private onDefaultChange: (boardId: string) => void;
   private onEditBoard: (boardId: string | null) => void;
 
   constructor(
     app: App,
     opts: {
-      defaultBoardId: string;
-      onDefaultChange: (boardId: string) => void;
       onEditBoard: (boardId: string | null) => void;
     },
   ) {
     super(app);
-    this.defaultBoardId = opts.defaultBoardId;
-    this.onDefaultChange = opts.onDefaultChange;
     this.onEditBoard = opts.onEditBoard;
   }
 
@@ -426,7 +466,7 @@ export class KanbanBoardsListModal extends CustomModal {
     head.createEl("h2", { text: tRaw("kanban.manageBoards"), cls: "kbm-title" });
 
     const newBtn = head.createEl("button", {
-      text: `+ ${tRaw("kanban.newBoard")}`,
+      text: `+ ${tRaw("kanban.createBoard")}`,
       cls: "kbm-add-col-btn mod-cta",
       attr: { type: "button" },
     });
@@ -437,66 +477,56 @@ export class KanbanBoardsListModal extends CustomModal {
 
     const list = this.contentEl.createDiv("kbm-board-list");
 
-    // Built-in default board
-    this.renderBoardRow(list, {
-      id: "default",
-      name: tRaw("kanban.title"),
-      icon: "🗂",
-    }, true);
+    // Project boards only — no default/primary board
+    const boards = get(kanbanBoards).filter((b) => !!b.projectId);
+    if (boards.length === 0) {
+      const empty = list.createDiv("kbm-empty");
+      empty.createDiv({ text: tRaw("kanban.noBoards"), cls: "kbm-empty-title" });
+      empty.createDiv({ text: tRaw("kanban.noBoardsHint"), cls: "kbm-empty-hint" });
+      return;
+    }
 
-    for (const board of get(kanbanBoards)) {
-      this.renderBoardRow(list, board, false);
+    for (const board of boards) {
+      const proj = get(projects).find((p) => p.id === board.projectId);
+      this.renderBoardRow(list, {
+        id: board.id,
+        name: proj?.name ?? board.name,
+        icon: proj?.icon || board.icon || "🗂",
+      });
+    }
+    // legacy project-less boards (kept after migration)
+    for (const board of get(kanbanBoards).filter((b) => !b.projectId)) {
+      this.renderBoardRow(list, board);
     }
   }
 
   private renderBoardRow(
     host: HTMLElement,
     board: { id: string; name: string; icon: string },
-    builtIn: boolean,
   ): void {
     const row = host.createDiv("kbm-board-row");
     row.createSpan({ text: board.icon || "🗂", cls: "kbm-board-icon" });
     row.createSpan({ text: board.name, cls: "kbm-board-name" });
 
-    const isDefault = this.defaultBoardId === board.id;
-    const defaultBtn = row.createEl("button", {
-      text: isDefault ? `★ ${tRaw("kanban.unsetDefault")}` : `☆ ${tRaw("kanban.setDefault")}`,
-      cls: "kbm-default-btn" + (isDefault ? " is-active" : ""),
-      attr: { type: "button" },
+    const editBtn = row.createEl("button", {
+      text: "✎",
+      cls: "kbm-move-btn",
+      attr: { type: "button", title: tRaw("common.edit") },
     });
-    defaultBtn.addEventListener("click", () => {
-      this.defaultBoardId = board.id;
-      this.onDefaultChange(board.id);
+    editBtn.addEventListener("click", () => {
+      this.close();
+      this.onEditBoard(board.id);
+    });
+
+    const delBtn = row.createEl("button", {
+      text: "✕",
+      cls: "kbm-col-del",
+      attr: { type: "button", title: tRaw("common.delete") },
+    });
+    delBtn.addEventListener("click", () => {
+      removeKanbanBoard(board.id);
       this.renderList();
     });
-
-    if (!builtIn) {
-      const editBtn = row.createEl("button", {
-        text: "✎",
-        cls: "kbm-move-btn",
-        attr: { type: "button", title: tRaw("common.edit") },
-      });
-      editBtn.addEventListener("click", () => {
-        this.close();
-        this.onEditBoard(board.id);
-      });
-
-      const delBtn = row.createEl("button", {
-        text: "✕",
-        cls: "kbm-col-del",
-        attr: { type: "button", title: tRaw("common.delete") },
-      });
-      delBtn.addEventListener("click", () => {
-        removeKanbanBoard(board.id);
-        if (this.defaultBoardId === board.id) {
-          this.defaultBoardId = "default";
-          this.onDefaultChange("default");
-        }
-        this.renderList();
-      });
-    } else {
-      row.createSpan({ text: tRaw("kanban.builtIn"), cls: "kbm-built-in" });
-    }
   }
 }
 

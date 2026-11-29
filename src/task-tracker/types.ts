@@ -60,6 +60,8 @@ export interface IProject {
   archived: boolean;
   sortOrder: number;
   createdAt: number;
+  /** Nesting: parent project id (null/absent = top level). */
+  parentId?: string | null;
 }
 
 export interface TimeLog {
@@ -111,7 +113,48 @@ export interface IKanbanBoard {
   columns: IKanbanColumnDef[];
   createdAt: number;
   sortOrder: number;
+  /** Board ⇄ project binding (redesign: a board IS the project's board). */
+  projectId?: string | null;
   filters?: IKanbanBoardFilters;
+}
+
+/** Stable board id for a project's board. */
+export function projectBoardId(projectId: string): string {
+  return `proj:${projectId}`;
+}
+
+/** A fresh default board bound to a project (persist only when edited). */
+export function projectBoard(projectId: string, projectName: string, projectIcon: string): IKanbanBoard {
+  return {
+    id: projectBoardId(projectId),
+    name: projectName,
+    icon: projectIcon,
+    columns: createDefaultKanbanColumns(),
+    projectId,
+    createdAt: 0,
+    sortOrder: 0,
+  };
+}
+
+/** Find the project's board, falling back to an in-memory default. */
+export function boardForProject(
+  boards: IKanbanBoard[],
+  projectId: string,
+  projectName: string,
+  projectIcon: string,
+): IKanbanBoard {
+  return boards.find((b) => b.projectId === projectId) ?? projectBoard(projectId, projectName, projectIcon);
+}
+
+/** One-time migration: bind legacy free-standing boards via projectFilterId. */
+export function migrateBoardsToProjects(boards: IKanbanBoard[]): IKanbanBoard[] {
+  let changed = false;
+  const next = boards.map((b) => {
+    if (b.projectId !== undefined) return b;
+    changed = true;
+    return { ...b, projectId: b.filters?.projectFilterId ?? null };
+  });
+  return changed ? next : boards;
 }
 
 export interface ITaskTrackerData {

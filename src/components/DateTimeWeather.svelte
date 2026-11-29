@@ -35,6 +35,28 @@
 
   let activeTooltip: HTMLDivElement | null = null;
 
+  /** Manual LAN flush (dtw-bar «Синхронизировать сейчас») — supplied by main.ts. */
+  export let onSyncNow: (() => Promise<void>) | null = null;
+
+  let syncState: "idle" | "syncing" | "done" = "idle";
+  let syncTimeStr = "";
+  let syncResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function handleSyncNow() {
+    if (!onSyncNow || syncState === "syncing") return;
+    syncState = "syncing";
+    try {
+      await onSyncNow();
+    } catch {
+      syncState = "idle";
+      return;
+    }
+    syncTimeStr = new Date().toLocaleTimeString(numberLocale, { hour: "2-digit", minute: "2-digit" });
+    syncState = "done";
+    if (syncResetTimer) clearTimeout(syncResetTimer);
+    syncResetTimer = setTimeout(() => { syncState = "idle"; }, 5000);
+  }
+
   function switchToTasks() {
     // Tasks are already in the main view
   }
@@ -297,6 +319,7 @@
   onDestroy(() => {
     if (timer) clearInterval(timer);
     if (weatherTimer) clearInterval(weatherTimer);
+    if (syncResetTimer) clearTimeout(syncResetTimer);
     unsubTasks?.();
     unsubFinance?.();
     unsubHabits?.();
@@ -430,6 +453,30 @@
       {/if}
     </span>
   {/if}
+  {#if $settings.lanSyncEnabled && onSyncNow}
+    <span class="dtw-sep"></span>
+    <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
+    <span
+      class="dtw-item dtw-hoverable dtw-sync"
+      class:dtw-sync-done={syncState === "done"}
+      role="button"
+      tabindex="0"
+      title={$t("dtw.sync")}
+      on:click={handleSyncNow}
+      on:keydown={(e) => { if (e.key === 'Enter' || e.key === ' ') handleSyncNow(); }}
+    >
+      <span class="dtw-icon">{syncState === "done" ? "✓" : syncState === "syncing" ? "⟳" : "🔄"}</span>
+      <span>
+        {#if syncState === "syncing"}
+          {$t("dtw.syncing")}
+        {:else if syncState === "done"}
+          {$t("dtw.synced", { time: syncTimeStr })}
+        {:else}
+          {$t("dtw.sync")}
+        {/if}
+      </span>
+    </span>
+  {/if}
 </div>
 
 <style>
@@ -523,6 +570,14 @@
     padding: 0 4px;
     color: var(--text-muted);
     transition: color 0.2s;
+  }
+
+  :global(.dtw-sync:hover) {
+    color: var(--text-normal);
+  }
+
+  :global(.dtw-sync-done) {
+    color: var(--color-green);
   }
 
   :global(.dtw-tooltip-time) {

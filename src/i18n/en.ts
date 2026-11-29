@@ -1048,6 +1048,11 @@ export const en = {
   kanban: {
     title: "Kanban Board",
     boards: "Boards",
+    noBoards: "No boards",
+    noBoardsHint: "Create a board and bind it to a project",
+    createBoard: "Create board",
+    pickProject: "Project",
+    pickProjectHint: "The board is bound to a project — boards switch by project",
     defaultBoard: "Default board",
     setDefault: "Set as default",
     unsetDefault: "Default board",

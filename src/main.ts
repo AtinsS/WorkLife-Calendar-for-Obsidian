@@ -64,6 +64,7 @@ import { NotificationService } from "./services/NotificationService";
 import { checkForPluginUpdate } from "./services/updateCheck";
 import { initGistSync } from "./services/GistSyncService";
 import { LanSyncServer } from "./services/lanSync/server";
+import { flushAllToFiles } from "./services/lanSync/stateCodec";
 import { refreshAllSubscriptions } from "./services/calendarSubscriptions";
 import { loadCustomEvents, customEventsStore } from "./services/customEvents";
 import AIExtractView from "./views/AIExtractView";
@@ -795,6 +796,9 @@ export default class CalendarPlugin extends Plugin {
     // If container still exists in DOM, don't re-inject
     if (this.dtwContainer && document.body.contains(this.dtwContainer)) return;
 
+    // The old container can be detached (leaf re-render) while the component
+    // is still alive — destroy it first or its intervals/subscriptions leak.
+    this.removeDateTimeWeather();
     // Clean up any orphaned dtw-bar elements from previous plugin loads
     document.querySelectorAll(".mcp-dtw-global").forEach((el) => el.remove());
 
@@ -825,6 +829,10 @@ export default class CalendarPlugin extends Plugin {
   }
 
   private createDateTimeWeatherPanel(): void {
+    // defensive: never overwrite a live panel — its timers/subscriptions would leak
+    if (this.dtwPanel) {
+      this.removeDateTimeWeather();
+    }
     const mainSplit = this.app.workspace.containerEl.querySelector(
       ".workspace-split.mod-root"
     );
@@ -865,6 +873,7 @@ export default class CalendarPlugin extends Plugin {
       props: {
         onOpenCalendar: () => this.activateCalendarView(),
         onOpenFinance: () => this.activateFinanceView(),
+        onSyncNow: () => flushAllToFiles(this),
       },
     });
   }

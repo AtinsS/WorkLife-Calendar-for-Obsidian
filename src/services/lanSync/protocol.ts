@@ -100,6 +100,47 @@ export const LAN_PREFIX = "/wl-sync/v1";
 export const LAN_PATH_HELLO = `${LAN_PREFIX}/hello`;
 export const LAN_PATH_STATE = `${LAN_PREFIX}/state`;
 export const LAN_PATH_SYNC = `${LAN_PREFIX}/sync`;
+/** Notes (vault .md files) — list / read / write / delete. */
+export const LAN_PATH_NOTES = `${LAN_PREFIX}/notes`;
+export const LAN_PATH_NOTE_CONTENT = `${LAN_PREFIX}/notes/content`;
+
+export interface NoteMeta {
+  path: string;
+  mtime: number;
+  size: number;
+  /** "md" (default) or "canvas" — Obsidian canvas JSON. */
+  kind?: "md" | "canvas";
+}
+
+export interface NoteListResponse {
+  ok: true;
+  notes: NoteMeta[];
+}
+
+export interface NoteContentResponse {
+  ok: true;
+  path: string;
+  content: string;
+  mtime: number;
+}
+
+export interface NoteWriteRequest {
+  path: string;
+  content: string;
+}
+
+/**
+ * Normalize and validate a vault-relative note path.
+ * Returns null for empty / absolute / `..`-escaping paths.
+ */
+export function normalizeNotePath(raw: string | undefined | null): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  let p = raw.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!p) return null;
+  const parts = p.split("/").filter((s) => s.length > 0 && s !== ".");
+  if (parts.length === 0 || parts.some((s) => s === "..")) return null;
+  return parts.join("/");
+}
 
 /** Timestamp accessors — keep in sync with the app's syncService.ts. */
 const num = (v: unknown): number | undefined =>

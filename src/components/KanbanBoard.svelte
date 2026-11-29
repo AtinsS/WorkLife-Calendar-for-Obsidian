@@ -8,7 +8,7 @@
   import { requestTaskDeletion } from "../task-tracker/taskDeletion";
   import { activeTimers, formatDuration } from "../task-tracker/TimerManager";
   import type { ITask, TaskStatus, IProject, IKanbanColumnDef } from "../task-tracker/types";
-  import { DEFAULT_KANBAN_BOARD_ID, createDefaultKanbanColumns } from "../task-tracker/types";
+  
   import { settings } from "../ui/stores";
   import { t } from "../i18n";
 
@@ -28,20 +28,6 @@
     autoStartTimer: boolean;
   }
 
-  function defaultColumns(): KanbanColumn[] {
-    const defs = createDefaultKanbanColumns();
-    return defs.map((d) => ({
-      key: d.id,
-      icon: d.icon,
-      label: "",
-      color: d.color,
-      statuses: d.statuses,
-      statusIcon: d.id === "todo" ? "○" : d.id === "progress" ? "◐" : d.id === "paused" ? "⏸" : d.id === "done" ? "✓" : "✕",
-      isFreeForm: false,
-      autoStartTimer: true,
-    }));
-  }
-
   function columnsFromDef(defs: IKanbanColumnDef[]): KanbanColumn[] {
     return defs.map((d) => ({
       key: d.id,
@@ -55,59 +41,39 @@
     }));
   }
 
-  // Active board
-  let activeBoardId: string = DEFAULT_KANBAN_BOARD_ID;
+  // Active board — no default/primary board; explicit project boards only
+  let activeBoardId = "";
   let showBoardPicker = false;
 
-  $: customBoards = $kanbanBoards;
+  $: customBoards = $kanbanBoards.filter((b) => !!b.projectId);
+  // Boards switch by project: board rows carry their project for labels
+  $: projectBoards = customBoards.map((b) => ({
+    project: $projects.find((p) => p.id === b.projectId) ?? null,
+    board: b,
+  }));
   $: {
-    const preferred = ($settings as { defaultKanbanBoardId?: string }).defaultKanbanBoardId || DEFAULT_KANBAN_BOARD_ID;
-    // Keep current selection if it still exists; otherwise fall back to default
-    const ids = new Set([DEFAULT_KANBAN_BOARD_ID, ...customBoards.map((b) => b.id)]);
-    if (!ids.has(activeBoardId)) activeBoardId = preferred && ids.has(preferred) ? preferred : DEFAULT_KANBAN_BOARD_ID;
-    if (!activeBoardId) activeBoardId = preferred;
+    // Keep current selection if it still exists; otherwise pick the first board
+    const ids = new Set(customBoards.map((b) => b.id));
+    if (!ids.has(activeBoardId)) activeBoardId = customBoards[0]?.id ?? "";
   }
-  $: activeBoard = activeBoardId === DEFAULT_KANBAN_BOARD_ID
-    ? null
-    : customBoards.find((b) => b.id === activeBoardId) || null;
-  $: preferredDefaultId = ($settings as { defaultKanbanBoardId?: string }).defaultKanbanBoardId || DEFAULT_KANBAN_BOARD_ID;
-  $: isDefaultBoard = activeBoardId === preferredDefaultId;
+  $: activeBoard = customBoards.find((b) => b.id === activeBoardId) ?? null;
+  /** Board ⇄ project: project boards show only their project's tasks. */
+  $: activeBoardProjectId = activeBoard?.projectId ?? null;
 
-  $: columns = activeBoard ? columnsFromDef(activeBoard.columns) : defaultColumns();
-
-  $: {
-    // Localize built-in column labels
-    if (!activeBoard) {
-      columns[0].label = $t("tasks.kanban.todo");
-      columns[1].label = $t("tasks.kanban.progress");
-      columns[2].label = $t("tasks.kanban.paused");
-      columns[3].label = $t("tasks.kanban.done");
-      columns[4].label = $t("tasks.kanban.failed");
-    }
-  }
+  $: columns = activeBoard ? columnsFromDef(activeBoard.columns) : [];
 
   let draggedTask: ITask | null = null;
   let dragOverColumn: string | null = null;
   let dateInputRef: HTMLInputElement | null = null;
 
   // Date filter
-  type FilterMode = "today" | "all" | "date";
-  let filterMode: FilterMode = "today";
+  type FilterMode = "all" | "date";
+  let filterMode: FilterMode = "all";
   let filterDateStr = momentFn().format("YYYY-MM-DD");
 
-  // Project filter
-  let projectFilterId: string | null = null;
-  let showProjectPicker = false;
 
   function setFilter(mode: FilterMode) {
     filterMode = mode;
-    if (mode === "today") filterDateStr = momentFn().format("YYYY-MM-DD");
-    persistFilters();
-  }
-
-  function selectProject(id: string | null) {
-    projectFilterId = id;
-    showProjectPicker = false;
     persistFilters();
   }
 
@@ -120,11 +86,10 @@
   }
 
   function persistFilters(): void {
-    if (activeBoardId === DEFAULT_KANBAN_BOARD_ID) return;
+    if (!activeBoardId) return;
     saveKanbanBoardFilters(activeBoardId, {
       filterMode,
       filterDateStr,
-      projectFilterId,
     });
   }
 
@@ -132,30 +97,23 @@
     const board = customBoards.find((b) => b.id === activeBoardId);
     const f = board?.filters;
     if (!f) {
-      filterMode = "today";
+      filterMode = "all";
       filterDateStr = momentFn().format("YYYY-MM-DD");
-      projectFilterId = null;
       return;
     }
-    filterMode = f.filterMode || "today";
+    filterMode = f.filterMode === "date" ? "date" : "all";
     filterDateStr = f.filterDateStr || momentFn().format("YYYY-MM-DD");
-    projectFilterId = f.projectFilterId ?? null;
   }
 
-  async function openBoardsManager(): Promise<void> {
+  /** openCreate=true → jump straight into the create-board modal. */
+  async function openBoardsManager(openCreate = false): Promise<void> {
     showBoardPicker = false;
-    const plugin = (
-      appInstance as unknown as {
-        plugins?: { getPlugin?: (id: string) => { writeOptions?: (c: Record<string, unknown>) => Promise<void> } | undefined };
-      }
-    ).plugins?.getPlugin?.("worklife-calendar");
     const mod = await import("../task-tracker/KanbanBoardModal");
+    if (openCreate) {
+      new mod.KanbanBoardModal(appInstance, { editBoardId: null }).open();
+      return;
+    }
     new mod.KanbanBoardsListModal(appInstance, {
-      defaultBoardId: preferredDefaultId,
-      onDefaultChange: (boardId: string) => {
-        if (plugin?.writeOptions) void plugin.writeOptions({ defaultKanbanBoardId: boardId });
-        else void settings.update((s) => ({ ...s, defaultKanbanBoardId: boardId }));
-      },
       onEditBoard: (boardId: string | null) => {
         void import("../task-tracker/KanbanBoardModal").then(({ KanbanBoardModal }) => {
           new KanbanBoardModal(appInstance, { editBoardId: boardId }).open();
@@ -169,9 +127,6 @@
   function closePickersOnOutsideClick(e: MouseEvent) {
     const target = e.target as HTMLElement | null;
     if (!target) return;
-    if (showProjectPicker && !target.closest(".kanban-project-picker")) {
-      showProjectPicker = false;
-    }
     if (showBoardPicker && !target.closest(".kanban-board-picker")) {
       showBoardPicker = false;
     }
@@ -202,17 +157,8 @@
   }
 
   function toggleBoardPicker(e: MouseEvent): void {
-    showProjectPicker = false;
     showBoardPicker = !showBoardPicker;
     if (showBoardPicker) {
-      positionDropdown(e.currentTarget as HTMLElement);
-    }
-  }
-
-  function toggleProjectPickerMenu(e: MouseEvent): void {
-    showBoardPicker = false;
-    showProjectPicker = !showProjectPicker;
-    if (showProjectPicker) {
       positionDropdown(e.currentTarget as HTMLElement);
     }
   }
@@ -221,7 +167,8 @@
   $: filterDateUID = filterMode === "all" ? null : getDateUID(momentFn(filterDateStr, "YYYY-MM-DD"), "day");
 
   function matchesFilters(t: ITask): boolean {
-    if (projectFilterId && t.projectId !== projectFilterId) return false;
+    // Board ⇄ project binding: project boards only show their project's tasks
+    if (activeBoardProjectId && t.projectId !== activeBoardProjectId) return false;
     if (filterMode === "all") return true;
     return t.dateUID === filterDateUID;
   }
@@ -444,9 +391,6 @@
 
 <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
 <div class="kanban-filters" on:click|stopPropagation on:keydown|stopPropagation>
-  <button class="kanban-filter-btn" class:active={filterMode === "today"} on:click={() => setFilter("today")}>
-    📅 {$t("schedule.today")}
-  </button>
   <button class="kanban-filter-btn" class:active={filterMode === "all"} on:click={() => setFilter("all")}>
     📋 {$t("tasks.tabs.all")}
   </button>
@@ -457,29 +401,18 @@
     on:change={(e) => { filterDateStr = e.currentTarget.value; filterMode = "date"; persistFilters(); }}
   />
   <div class="kanban-project-picker kanban-board-picker">
-    <button class="kanban-filter-btn kanban-project-btn" class:active={activeBoardId !== DEFAULT_KANBAN_BOARD_ID} on:click|stopPropagation={toggleBoardPicker}>
+    <button class="kanban-filter-btn kanban-project-btn" on:click|stopPropagation={toggleBoardPicker}>
       <span>{activeBoard?.icon || "🗂"}</span>
       <span>{activeBoard?.name || $t("kanban.title")}</span>
-      {#if isDefaultBoard}<span class="kanban-default-star" title={$t("kanban.defaultBoard")}>★</span>{/if}
       <span class="kanban-project-arrow" class:rotated={showBoardPicker}>▾</span>
     </button>
     {#if showBoardPicker}
       <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
       <div class="kanban-project-dropdown" on:click|stopPropagation on:keydown|stopPropagation>
-        <button class="kanban-project-item" class:active={activeBoardId === DEFAULT_KANBAN_BOARD_ID}
-          on:click={() => selectBoard(DEFAULT_KANBAN_BOARD_ID)}>
-          <span>🗂</span> {$t("kanban.title")}
-          {#if preferredDefaultId === DEFAULT_KANBAN_BOARD_ID}
-            <span class="kanban-default-star">★</span>
-          {/if}
-        </button>
-        {#each customBoards as board (board.id)}
-          <button class="kanban-project-item" class:active={activeBoardId === board.id}
-            on:click={() => selectBoard(board.id)}>
-            <span>{board.icon || "🗂"}</span> {board.name}
-            {#if preferredDefaultId === board.id}
-              <span class="kanban-default-star">★</span>
-            {/if}
+        {#each projectBoards as pb (pb.board.id)}
+          <button class="kanban-project-item" class:active={activeBoardId === pb.board.id}
+            on:click={() => selectBoard(pb.board.id)}>
+            <span style="color: {pb.project?.color ?? 'inherit'}">{pb.board.icon || "🗂"}</span> {pb.project?.name ?? pb.board.name}
           </button>
         {/each}
         <button class="kanban-project-item kanban-manage-boards" on:click={() => openBoardsManager()}>
@@ -488,36 +421,18 @@
       </div>
     {/if}
   </div>
-  <div class="kanban-project-picker">
-    <button class="kanban-filter-btn kanban-project-btn" class:active={projectFilterId !== null} on:click|stopPropagation={toggleProjectPickerMenu}>
-      {#if projectFilterId}
-        {@const proj = $projects.find(p => p.id === projectFilterId)}
-        <span style="color: {proj?.color || 'inherit'}">{proj?.icon || '📁'}</span>
-        <span>{proj?.name || $t("tasks.modal.project")}</span>
-      {:else}
-        <span>📂</span>
-        <span>{$t("tasks.tabs.all")}</span>
-      {/if}
-      <span class="kanban-project-arrow" class:rotated={showProjectPicker}>▾</span>
-    </button>
-    {#if showProjectPicker}
-      <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
-      <div class="kanban-project-dropdown" on:click|stopPropagation on:keydown|stopPropagation>
-        <button class="kanban-project-item" class:active={projectFilterId === null}
-          on:click={() => selectProject(null)}>
-          <span>📂</span> {$t("tasks.tabs.all")}
-        </button>
-        {#each $projects.filter(p => !p.archived) as project (project.id)}
-          <button class="kanban-project-item" class:active={projectFilterId === project.id}
-            on:click={() => selectProject(project.id)}>
-            <span style="color: {project.color}">{project.icon || '📁'}</span> {project.name}
-          </button>
-        {/each}
-      </div>
-    {/if}
-  </div>
 </div>
 
+{#if !activeBoard}
+  <div class="kanban-empty">
+    <div class="kanban-empty-icon">🗂</div>
+    <div class="kanban-empty-title">{$t("kanban.noBoards")}</div>
+    <div class="kanban-empty-hint">{$t("kanban.noBoardsHint")}</div>
+    <button class="kanban-empty-btn mod-cta" on:click={() => openBoardsManager(true)}>
+      + {$t("kanban.createBoard")}
+    </button>
+  </div>
+{:else}
 <div class="kanban-board">
   {#each columns as col (col.key)}
     {@const columnTasks = tasksForColumn(col)}
@@ -637,3 +552,4 @@
     </div>
   {/each}
 </div>
+{/if}

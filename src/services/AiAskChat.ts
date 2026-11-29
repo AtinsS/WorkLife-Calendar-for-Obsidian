@@ -160,6 +160,8 @@ export class AiAskChat {
   private selectionChipEl: HTMLElement | null = null;
   private chipsRowEl: HTMLElement | null = null;
   private selectionToolbarEl: HTMLElement | null = null;
+  /** Document-level listeners from bindSelectionToolbar (removed in destroy). */
+  private selToolbarCleanup: (() => void) | null = null;
   private styleRowEl: HTMLElement | null = null;
   private barTogglesEl: HTMLElement | null = null;
   private tokenTotalEl: HTMLElement | null = null;
@@ -323,6 +325,8 @@ export class AiAskChat {
     this.abort = null;
     this.isRunning = false;
     this.root.removeClass("scanning", "generating");
+    this.selToolbarCleanup?.();
+    this.selToolbarCleanup = null;
     this.selectionToolbarEl?.remove();
     this.selectionToolbarEl = null;
     this.messagesEl = null;
@@ -966,6 +970,7 @@ export class AiAskChat {
    * Uses the popout window's selection (not `window` — chat lives in its own leaf).
    */
   private bindSelectionToolbar(): void {
+    this.selToolbarCleanup?.(); // idempotent: re-mount must not stack listeners
     const host = this.root.ownerDocument;
     const getSel = (): string =>
       (host.defaultView ?? window).getSelection()?.toString().trim() || "";
@@ -975,7 +980,7 @@ export class AiAskChat {
       this.selectionToolbarEl = null;
     };
 
-    host.addEventListener("selectionchange", () => {
+    const onSelectionChange = () => {
       const sel = getSel();
       const range = (host.defaultView ?? window).getSelection()?.rangeCount
         ? (host.defaultView ?? window).getSelection()?.getRangeAt(0)
@@ -1020,14 +1025,21 @@ export class AiAskChat {
       const bar = this.selectionToolbarEl;
       bar.style.top = `${Math.max(8, rect.top - 44)}px`;
       bar.style.left = `${Math.max(8, rect.left + rect.width / 2)}px`;
-    });
+    };
 
-    host.addEventListener("mousedown", (e) => {
+    const onMouseDown = (e: MouseEvent) => {
       if (this.selectionToolbarEl && !this.selectionToolbarEl.contains(e.target as Node)) {
         // Delay so the click on the toolbar button still fires
         window.setTimeout(hide, 150);
       }
-    });
+    };
+
+    host.addEventListener("selectionchange", onSelectionChange);
+    host.addEventListener("mousedown", onMouseDown);
+    this.selToolbarCleanup = () => {
+      host.removeEventListener("selectionchange", onSelectionChange);
+      host.removeEventListener("mousedown", onMouseDown);
+    };
   }
 
   /** Right-click menu on a selected fragment inside a message. */

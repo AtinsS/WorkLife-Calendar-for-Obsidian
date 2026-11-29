@@ -5,7 +5,7 @@ import type CalendarPlugin from "src/main";
 import { getDateUID } from "obsidian-daily-notes-interface";
 
 import type { ITask, IProject, ITaskTrackerData, IChecklistItem, TimeLog, TaskStatus, DateUID, IKanbanBoard, IKanbanColumnDef, RecurrenceConfig } from "./types";
-import { TASK_TRACKER_DATA_VERSION } from "./types";
+import { TASK_TRACKER_DATA_VERSION, migrateBoardsToProjects } from "./types";
 import { loadTaskData, saveTaskData, generateId } from "./storage";
 import { startTimer, resumeTimer, stopTimer, addTimeLog } from "./TimerManager";
 import { settings } from "../ui/stores";
@@ -155,7 +155,7 @@ export async function initTaskStores(plugin: CalendarPlugin): Promise<void> {
     projects.set(data.projects);
     timeLogs.set(data.timeLogs || []);
     checklists.set(data.checklists || []);
-    kanbanBoards.set(data.kanbanBoards || []);
+    kanbanBoards.set(migrateBoardsToProjects(data.kanbanBoards || []));
     loaded = true;
 
     // Only run cleanup if we actually loaded data (prevents overwriting vault with empty arrays
@@ -203,7 +203,7 @@ export function reloadTaskStores(plugin: CalendarPlugin): void {
     projects.set(data.projects);
     timeLogs.set(data.timeLogs || []);
     checklists.set(data.checklists || []);
-    kanbanBoards.set(data.kanbanBoards || []);
+    kanbanBoards.set(migrateBoardsToProjects(data.kanbanBoards || []));
     if (data.tasks.length > 0) {
       autoCleanupCompleted();
     }
@@ -856,6 +856,8 @@ export function removeProject(id: string): void {
   tasks.update((current) =>
     current.map((t) => (t.projectId === id ? { ...t, projectId: null } : t))
   );
+  // the project's kanban board dies with it
+  kanbanBoards.update((current) => current.filter((b) => b.projectId !== id));
   debouncedSave();
 }
 
@@ -873,14 +875,20 @@ export function reorderProjects(orderedIds: string[]): void {
   debouncedSave();
 }
 
+/** Persist a reordered/renested project list in one write (tree DnD). */
+export function saveProjects(list: IProject[]): void {
+  projects.set(list);
+  debouncedSave();
+}
+
 // --- Custom kanban boards ---
 
 export function addKanbanBoard(
-  boardData: Omit<IKanbanBoard, "id" | "createdAt">
+  boardData: Omit<IKanbanBoard, "id" | "createdAt"> & { id?: string }
 ): IKanbanBoard {
   const board: IKanbanBoard = {
     ...boardData,
-    id: generateId(),
+    id: boardData.id ?? generateId(),
     createdAt: Date.now(),
   };
   kanbanBoards.update((current) => [...current, board]);

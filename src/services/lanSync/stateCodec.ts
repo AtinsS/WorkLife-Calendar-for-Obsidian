@@ -125,6 +125,20 @@ export async function applyStateToStores(
   return { reload: true };
 }
 
+/**
+ * Force every module to persist its current state to calendar-data/ right
+ * now (dtw-bar «Синхронизировать сейчас»). Mirrors the save side of
+ * applyStateToStores without touching the stores themselves.
+ */
+export async function flushAllToFiles(plugin: CalendarPlugin): Promise<void> {
+  immediateTaskSave();
+  immediateHabitSave();
+  await saveCustomEvents(plugin, get(customEventsStore));
+  await immediateFinanceSave();
+  saveCustomExpenseCategories(getCustomExpenseCategories());
+  await immediateAnalyticsSave();
+}
+
 /** Split wire tombstones into the two tracker-file groups the app expects. */
 export function splitTombstonesForFiles(tombstones: Tombstone[]): {
   taskTombstones: Tombstone[];

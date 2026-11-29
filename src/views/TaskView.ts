@@ -4,8 +4,9 @@ import { VIEW_TYPE_TASKS } from "../constants";
 import TaskPanel from "../task-tracker/TaskPanel.svelte";
 import { get } from "svelte/store";
 import { tRaw } from "../i18n";
-import { selectedDate, projects, taskFilter, removeProject } from "../task-tracker/stores";
+import { selectedDate, projects, taskFilter, removeProject, saveProjects } from "../task-tracker/stores";
 import type { IProject } from "../task-tracker/types";
+import { flattenProjects, moveProject, visibleRows } from "../task-tracker/projectTree";
 import { ProjectFormModal, DeleteConfirmModal } from "../task-tracker/ProjectModal";
 import { getDateUID } from "obsidian-daily-notes-interface";
 import {
@@ -25,6 +26,8 @@ export default class TaskView extends ItemView {
   private panelsContainer: HTMLElement | null = null;
   private tasksUnsub: (() => void) | null = null;
   private projectsUnsub: (() => void) | null = null;
+  /** Collapsed parent projects (tree expand/collapse). */
+  private collapsed = new Set<string>();
 
   constructor(leaf: WorkspaceLeaf) {
     super(leaf);
@@ -131,28 +134,98 @@ export default class TaskView extends ItemView {
   private renderProjectSidebar(): void {
     if (!this.projectSidebar) return;
 
-    projects.subscribe((projectList: IProject[]) => {
-      this.projectSidebar.empty();
+    this.projectsUnsub?.();
+    this.projectsUnsub = projects.subscribe((projectList: IProject[]) => {
+      this.renderProjectList(projectList);
+    });
+    this.renderProjectList(get(projects));
+    this.wireFilterHighlight();
+  }
 
-      const allBtn = this.projectSidebar.createDiv({ cls: "task-view-sidebar-btn" });
-      allBtn.createDiv({ cls: "task-view-sidebar-icon", text: "📂" });
-      allBtn.createDiv({ cls: "task-view-sidebar-name", text: tRaw("tasks.tabs.all") });
-      const filter: { projectId: string | null } = get(taskFilter);
-      if (filter.projectId === null) allBtn.addClass("active");
-      allBtn.addEventListener("click", () => taskFilter.update((f) => ({ ...f, projectId: null })));
+  private renderProjectList(projectList: IProject[]): void {
+    if (!this.projectSidebar) return;
+    this.projectSidebar.empty();
 
-      const activeProjects = projectList.filter((p) => !p.archived);
-      for (const project of activeProjects) {
-        const btn = this.projectSidebar.createDiv({ cls: "task-view-sidebar-btn" });
-        btn.style.setProperty("--project-color", project.color || "var(--mcp-accent)");
-        btn.createDiv({ cls: "task-view-sidebar-icon", text: project.icon || "📁" });
-        btn.createDiv({ cls: "task-view-sidebar-name", text: project.name });
-        if (filter.projectId === project.id) btn.addClass("active");
-        btn.addEventListener("click", () => {
-          taskFilter.update((f) => ({
-            ...f,
-            projectId: f.projectId === project.id ? null : project.id,
-          }));
+    const allBtn = this.projectSidebar.createDiv({ cls: "task-view-sidebar-btn" });
+    allBtn.createDiv({ cls: "task-view-sidebar-icon", text: "📂" });
+    allBtn.createDiv({ cls: "task-view-sidebar-name", text: tRaw("tasks.tabs.all") });
+    const filter: { projectId: string | null } = get(taskFilter);
+    if (filter.projectId === null) allBtn.addClass("active");
+    allBtn.addEventListener("click", () => taskFilter.update((f) => ({ ...f, projectId: null })));
+
+    // Tree with nesting + drag&drop (drag over row: top/bottom = reorder, middle = nest)
+    const rows = visibleRows(flattenProjects(projectList), this.collapsed);
+    for (const row of rows) {
+      const project = row.project;
+      const btn = this.projectSidebar.createDiv({ cls: "task-view-sidebar-btn" });
+      btn.style.setProperty("--project-color", project.color || "var(--mcp-accent)");
+      btn.style.paddingLeft = `${8 + row.depth * 16}px`;
+      if (row.hasChildren) {
+        const caret = btn.createDiv({
+          cls: "task-view-sidebar-caret",
+          text: this.collapsed.has(project.id) ? "▸" : "▾",
+        });
+        caret.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (this.collapsed.has(project.id)) this.collapsed.delete(project.id);
+          else this.collapsed.add(project.id);
+          this.renderProjectList(projectList);
+        });
+      } else {
+        btn.createDiv({ cls: "task-view-sidebar-caret", text: "·" });
+      }
+      btn.createDiv({ cls: "task-view-sidebar-icon", text: project.icon || "📁" });
+      btn.createDiv({ cls: "task-view-sidebar-name", text: project.name });
+      if (filter.projectId === project.id) btn.addClass("active");
+      btn.addEventListener("click", () => {
+        taskFilter.update((f) => ({
+          ...f,
+          projectId: f.projectId === project.id ? null : project.id,
+        }));
+      });
+
+        // ── drag & drop ──
+        btn.draggable = true;
+        btn.addEventListener("dragstart", (e) => {
+          e.dataTransfer.setData("text/plain", project.id);
+          e.dataTransfer.effectAllowed = "move";
+          btn.addClass("is-dragging");
+        });
+        btn.addEventListener("dragend", () => {
+          btn.removeClass("is-dragging");
+          this.projectSidebar?.querySelectorAll(".drop-above,.drop-below,.drop-nest").forEach((el) => {
+            el.removeClass("drop-above");
+            el.removeClass("drop-below");
+            el.removeClass("drop-nest");
+          });
+        });
+        btn.addEventListener("dragover", (e) => {
+          e.preventDefault();
+          const rect = btn.getBoundingClientRect();
+          const rel = (e.clientY - rect.top) / rect.height;
+          btn.removeClass("drop-above");
+          btn.removeClass("drop-below");
+          btn.removeClass("drop-nest");
+          btn.addClass(rel < 0.3 ? "drop-above" : rel < 0.7 ? "drop-nest" : "drop-below");
+        });
+        btn.addEventListener("dragleave", () => {
+          btn.removeClass("drop-above");
+          btn.removeClass("drop-below");
+          btn.removeClass("drop-nest");
+        });
+        btn.addEventListener("drop", (e) => {
+          e.preventDefault();
+          const dragId = e.dataTransfer.getData("text/plain");
+          const rect = btn.getBoundingClientRect();
+          const rel = (e.clientY - rect.top) / rect.height;
+          const drop =
+            rel < 0.3
+              ? ({ kind: "before", targetId: project.id } as const)
+              : rel < 0.7
+                ? ({ kind: "nest", targetId: project.id } as const)
+                : ({ kind: "after", targetId: project.id } as const);
+          const next = moveProject(projectList, dragId, drop);
+          if (next) saveProjects(next);
         });
 
         // CRUD: update / delete (create lives in the sidebar "+" button)
@@ -183,22 +256,12 @@ export default class TaskView extends ItemView {
           }).open();
         });
       }
-    });
+  }
 
-    taskFilter.subscribe(() => {
-      if (!this.projectSidebar) return;
-      const currentFilter: { projectId: string | null } = get(taskFilter);
-      const buttons = this.projectSidebar.querySelectorAll(".task-view-sidebar-btn");
-      buttons.forEach((btn, i) => {
-        if (i === 0) {
-          btn.classList.toggle("active", currentFilter.projectId === null);
-        } else {
-          const projectList: IProject[] = get(projects);
-          const activeProjects = projectList.filter((p) => !p.archived);
-          const project = activeProjects[i - 1];
-          if (project) btn.classList.toggle("active", currentFilter.projectId === project.id);
-        }
-      });
+  private wireFilterHighlight(): void {
+    this.tasksUnsub?.();
+    this.tasksUnsub = taskFilter.subscribe(() => {
+      this.renderProjectList(get(projects));
     });
   }
 }
