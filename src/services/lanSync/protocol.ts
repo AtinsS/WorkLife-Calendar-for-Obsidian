@@ -103,6 +103,8 @@ export const LAN_PATH_SYNC = `${LAN_PREFIX}/sync`;
 /** Notes (vault .md files) — list / read / write / delete. */
 export const LAN_PATH_NOTES = `${LAN_PREFIX}/notes`;
 export const LAN_PATH_NOTE_CONTENT = `${LAN_PREFIX}/notes/content`;
+/** Batch content read (manifest sync — download changed notes in chunks). */
+export const LAN_PATH_NOTES_BATCH = `${LAN_PREFIX}/notes/batch`;
 
 export interface NoteMeta {
   path: string;
@@ -110,6 +112,8 @@ export interface NoteMeta {
   size: number;
   /** "md" (default) or "canvas" — Obsidian canvas JSON. */
   kind?: "md" | "canvas";
+  /** Content hash (noteContentHash) — change detection for manifest sync. */
+  hash?: string;
 }
 
 export interface NoteListResponse {
@@ -122,11 +126,66 @@ export interface NoteContentResponse {
   path: string;
   content: string;
   mtime: number;
+  hash?: string;
 }
 
 export interface NoteWriteRequest {
   path: string;
   content: string;
+  /**
+   * Conditional write: hash of the version this edit is based on. When the
+   * current file hash differs, the server answers 409 with its copy instead
+   * of overwriting (both-sides-edited conflict).
+   */
+  baseHash?: string;
+}
+
+export interface NoteBatchRequest {
+  paths: string[];
+}
+
+export interface NoteBatchEntry {
+  path: string;
+  content: string;
+  mtime: number;
+  hash: string;
+}
+
+export interface NoteBatchResponse {
+  ok: true;
+  notes: NoteBatchEntry[];
+  /** Requested paths that no longer exist on the server. */
+  missing: string[];
+}
+
+/** 409 body — conditional write found a different server version. */
+export interface NoteConflictResponse {
+  ok: false;
+  error: "conflict";
+  current: NoteBatchEntry;
+}
+
+/** Max paths per batch request (contents can be large). */
+export const NOTE_BATCH_LIMIT = 32;
+
+/**
+ * Content hash shared by both ends of the notes channel — change detection
+ * for the manifest diff. Two cyrb53 passes (different seeds) as base36.
+ */
+export function noteContentHash(content: string): string {
+  const cyrb = (str: string, seed: number): number => {
+    let h1 = 0xdeadbeef ^ seed;
+    let h2 = 0x41c6ce57 ^ seed;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+  };
+  return cyrb(content, 0).toString(36) + "-" + cyrb(content, 1).toString(36);
 }
 
 /**

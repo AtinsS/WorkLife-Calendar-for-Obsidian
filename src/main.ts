@@ -64,7 +64,7 @@ import { NotificationService } from "./services/NotificationService";
 import { checkForPluginUpdate } from "./services/updateCheck";
 import { initGistSync } from "./services/GistSyncService";
 import { LanSyncServer } from "./services/lanSync/server";
-import { flushAllToFiles } from "./services/lanSync/stateCodec";
+import { readStateFromStores, applyStateToStores } from "./services/lanSync/stateCodec";
 import { refreshAllSubscriptions } from "./services/calendarSubscriptions";
 import { loadCustomEvents, customEventsStore } from "./services/customEvents";
 import AIExtractView from "./views/AIExtractView";
@@ -873,7 +873,6 @@ export default class CalendarPlugin extends Plugin {
       props: {
         onOpenCalendar: () => this.activateCalendarView(),
         onOpenFinance: () => this.activateFinanceView(),
-        onSyncNow: () => flushAllToFiles(this),
       },
     });
   }

@@ -18,10 +18,12 @@ import type CalendarPlugin from "../../main";
 import type { TAbstractFile, TFile } from "obsidian";
 import {
   LAN_PATH_HELLO,
+  LAN_PATH_NOTES_BATCH,
   LAN_PATH_NOTE_CONTENT,
   LAN_PATH_NOTES,
   LAN_PATH_STATE,
   LAN_PATH_SYNC,
+  NOTE_BATCH_LIMIT,
   RECORD_COLLECTIONS,
   RECORD_TS,
   SYNC_SCHEMA,
@@ -29,9 +31,13 @@ import {
   isStatePatch,
   isSyncState,
   normalizeNotePath,
+  noteContentHash,
   tokenMatches,
   type HelloResponse,
   type LanErrorResponse,
+  type NoteBatchEntry,
+  type NoteBatchResponse,
+  type NoteConflictResponse,
   type NoteContentResponse,
   type NoteListResponse,
   type NoteMeta,
@@ -225,7 +231,35 @@ export class LanSyncServer {
 
       // ── notes (vault .md files) ──
       if (method === "GET" && url === LAN_PATH_NOTES) {
-        const body: NoteListResponse = { ok: true, notes: this.listNotes() };
+        const body: NoteListResponse = { ok: true, notes: await this.listNotes() };
+        this.send(res, 200, body);
+        return;
+      }
+
+      if (method === "POST" && url === LAN_PATH_NOTES_BATCH) {
+        const raw = await this.readBody(req);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          this.send(res, 400, { ok: false, error: "invalid json" } satisfies LanErrorResponse);
+          return;
+        }
+        const paths = (parsed as { paths?: unknown })?.paths;
+        if (!Array.isArray(paths) || paths.some((p) => typeof p !== "string")) {
+          this.send(res, 400, { ok: false, error: "bad paths" } satisfies LanErrorResponse);
+          return;
+        }
+        const wanted = paths.slice(0, NOTE_BATCH_LIMIT).map((p) => normalizeNotePath(p as string));
+        const notes: NoteBatchEntry[] = [];
+        const missing: string[] = [];
+        for (const p of wanted) {
+          if (!p) continue;
+          const note = await this.readNote(p);
+          if (!note) missing.push(p);
+          else notes.push({ path: note.path, content: note.content, mtime: note.mtime, hash: note.hash });
+        }
+        const body: NoteBatchResponse = { ok: true, notes, missing };
         this.send(res, 200, body);
         return;
       }
@@ -256,9 +290,23 @@ export class LanSyncServer {
             return;
           }
           const content = (parsed as { content?: unknown })?.content;
+          const baseHash = (parsed as { baseHash?: unknown })?.baseHash;
           if (typeof content !== "string") {
             this.send(res, 400, { ok: false, error: "bad content" } satisfies LanErrorResponse);
             return;
+          }
+          // conditional write: refuse to clobber a version edited elsewhere
+          if (typeof baseHash === "string") {
+            const current = await this.readNote(notePath);
+            if (current && current.hash !== baseHash) {
+              const body: NoteConflictResponse = {
+                ok: false,
+                error: "conflict",
+                current: { path: current.path, content: current.content, mtime: current.mtime, hash: current.hash },
+              };
+              this.send(res, 409, body);
+              return;
+            }
           }
           const note = await this.writeNote(notePath, content);
           const body: NoteContentResponse = { ok: true, ...note };
@@ -352,26 +400,45 @@ export class LanSyncServer {
 
   // ── notes (vault .md and .canvas files) ──
 
-  private listNotes(): NoteMeta[] {
+  /** Content-hash cache — re-hash only when mtime/size change (manifest sync). */
+  private noteHashes = new Map<string, { mtime: number; size: number; hash: string }>();
+
+  private async hashOf(file: TFile): Promise<string> {
+    const cached = this.noteHashes.get(file.path);
+    if (cached && cached.mtime === file.stat.mtime && cached.size === file.stat.size) return cached.hash;
+    const content = await this.plugin.app.vault.cachedRead(file);
+    const hash = noteContentHash(content);
+    this.noteHashes.set(file.path, { mtime: file.stat.mtime, size: file.stat.size, hash });
+    return hash;
+  }
+
+  private async listNotes(): Promise<NoteMeta[]> {
     const files = this.plugin.app.vault
       .getFiles()
       .filter((f) => f.extension === "md" || f.extension === "canvas");
-    return files.map((f) => ({
-      path: f.path,
-      mtime: f.stat.mtime,
-      size: f.stat.size,
-      kind: f.extension === "canvas" ? "canvas" : "md",
-    }));
+    const out: NoteMeta[] = [];
+    for (const f of files) {
+      out.push({
+        path: f.path,
+        mtime: f.stat.mtime,
+        size: f.stat.size,
+        kind: f.extension === "canvas" ? "canvas" : "md",
+        hash: await this.hashOf(f),
+      });
+    }
+    return out;
   }
 
-  private async readNote(path: string): Promise<{ path: string; content: string; mtime: number } | null> {
+  private async readNote(path: string): Promise<{ path: string; content: string; mtime: number; hash: string } | null> {
     const file = this.plugin.app.vault.getAbstractFileByPath(path) as TFile | null;
     if (!file || !("stat" in file)) return null;
     const content = await this.plugin.app.vault.read(file);
-    return { path, content, mtime: file.stat.mtime };
+    const hash = noteContentHash(content);
+    this.noteHashes.set(path, { mtime: file.stat.mtime, size: file.stat.size, hash });
+    return { path, content, mtime: file.stat.mtime, hash };
   }
 
-  private async writeNote(path: string, content: string): Promise<{ path: string; content: string; mtime: number }> {
+  private async writeNote(path: string, content: string): Promise<{ path: string; content: string; mtime: number; hash: string }> {
     const vault = this.plugin.app.vault;
     const existing = vault.getAbstractFileByPath(path) as TFile | null;
     if (existing && "stat" in existing) {
@@ -388,7 +455,7 @@ export class LanSyncServer {
       await vault.create(path, content);
     }
     const note = await this.readNote(path);
-    return note ?? { path, content, mtime: Date.now() };
+    return note ?? { path, content, mtime: Date.now(), hash: noteContentHash(content) };
   }
 
   private async deleteNote(path: string): Promise<boolean> {
