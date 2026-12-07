@@ -137,24 +137,29 @@ export function moveProject(
   }
 
   const byId = new Map(projects.map((p) => [p.id, { ...p }]));
-  byId.get(dragId)!.parentId = newParent;
+  const dragged = byId.get(dragId);
+  if (!dragged) return projects.map((p) => ({ ...p }));
+  dragged.parentId = newParent;
 
   const withoutMoved = [...byId.values()].filter((p) => !subtree.has(p.id));
 
   // splice the moved root into the new sibling group and renumber it
   const group = childrenOf(withoutMoved, newParent);
   const at = beforeId ? group.findIndex((s) => s.id === beforeId) : group.length;
-  const movedRoot = byId.get(dragId)!;
+  const movedRoot = byId.get(dragId);
+  if (!movedRoot) return projects.map((p) => ({ ...p }));
   const ordered = [...group.slice(0, at < 0 ? group.length : at), movedRoot, ...group.slice(at < 0 ? group.length : at)];
   ordered.forEach((p, i) => {
-    byId.get(p.id)!.sortOrder = i;
+    const row = byId.get(p.id);
+    if (row) row.sortOrder = i;
   });
 
   // renumber the old sibling group when the parent changed
   const oldParent = drag.parentId ?? null;
   if (oldParent !== newParent) {
     childrenOf(withoutMoved, oldParent).forEach((p, i) => {
-      byId.get(p.id)!.sortOrder = i;
+      const row = byId.get(p.id);
+      if (row) row.sortOrder = i;
     });
   }
 

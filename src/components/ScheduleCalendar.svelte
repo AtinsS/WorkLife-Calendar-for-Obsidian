@@ -31,8 +31,6 @@
     fetchWeekWeather,
     type DayWeather,
   } from "../services/weatherService";
-  import { isDesktopAI } from "../services/aiQuickAdd";
-  import { app } from "../stores/appStore";
   import {
     collectAllCalendarOccurrences,
     customEventsStore,
@@ -709,16 +707,10 @@
 
   function initCalendar(): void {
     const initialView = isSmallPhone ? "timeGridDay" : "timeGridWeek";
-    const aiEnabled =
-      ($settings as { ollamaEnabled?: boolean }).ollamaEnabled === true &&
-      ($settings as { aiScheduleActionsEnabled?: boolean }).aiScheduleActionsEnabled !== false &&
-      isDesktopAI();
     const headerToolbar = {
       left: "prev,next",
       center: "title",
-      right: aiEnabled
-        ? "addEvent,aiActions,dayGridMonth,timeGridWeek,timeGridDay"
-        : "addEvent,dayGridMonth,timeGridWeek,timeGridDay",
+      right: "addEvent,dayGridMonth,timeGridWeek,timeGridDay",
     };
     const mirrorParent = document.body;
 
@@ -735,17 +727,12 @@
           text: `＋ ${tRaw("customEvents.addButton")}`,
           click: () => openCreateEventModal(),
         },
-        aiActions: {
-          text: `✨ ${tRaw("schedule.aiActions")}`,
-          click: () => openAiScheduleActions(),
-        },
       },
       buttonText: {
         month: tRaw("schedule.month"),
         week: tRaw("schedule.week"),
         day: tRaw("schedule.day"),
         addEvent: tRaw("customEvents.addButton"),
-        aiActions: tRaw("schedule.aiActions"),
       },
       slotMinTime: "06:00:00",
       slotMaxTime: "30:00:00",
@@ -1967,18 +1954,6 @@
           ]
         : []),
       { divider: true },
-      ...(!isMobile &&
-      ($settings as { ollamaEnabled?: boolean }).ollamaEnabled === true &&
-      ($settings as { aiSubtasksEnabled?: boolean }).aiSubtasksEnabled !== false &&
-      isDesktopAI()
-        ? [
-            {
-              label: tRaw("ai.contextMenuSubtasks"),
-              action: () => void contextAiSubtasks(),
-            },
-            { divider: true },
-          ]
-        : []),
       {
         label: ` ${tRaw("schedule.deleteEvent")}`,
         action: () => contextDeleteTask(),
@@ -2068,15 +2043,6 @@
     closeContextMenu();
   }
 
-  async function contextAiSubtasks(): Promise<void> {
-    const task = contextMenuTask;
-    closeContextMenu();
-    if (!task) return;
-    const { splitTaskIntoSubtasks } = await import("../services/aiSubtasks");
-    await splitTaskIntoSubtasks(plugin.app, task);
-    scheduleRefetch();
-  }
-
   async function contextDeleteTask(): Promise<void> {
     const task = contextMenuTask;
     closeContextMenu();
@@ -2101,18 +2067,6 @@
 
   export function refresh(): void {
     scheduleRefetch();
-  }
-
-  async function openAiScheduleActions(): Promise<void> {
-    const appInst = get(app) ?? plugin?.app;
-    if (!appInst) return;
-    const view = calendar?.view;
-    const start = view?.activeStart ?? null;
-    const end = view?.activeEnd ?? null;
-    const { AIScheduleModal } = await import("../services/AIScheduleModal");
-    new AIScheduleModal(appInst, start, end, {
-      saveOptions: (changes) => plugin.writeOptions(changes as Record<string, unknown>),
-    }).open();
   }
 </script>
 
@@ -2333,19 +2287,6 @@
     color: var(--mcp-text, var(--text-normal));
     font-size: 1.15em;
     font-weight: 600;
-  }
-
-  /* AI actions button in toolbar */
-  :global(.fc .fc-button.fc-aiActions-button) {
-    background: color-mix(in srgb, var(--mcp-accent, #7c5cfc) 22%, transparent);
-    border-color: color-mix(in srgb, var(--mcp-accent, #7c5cfc) 45%, transparent);
-    color: var(--mcp-text, var(--text-normal));
-  }
-
-  :global(.fc .fc-button.fc-aiActions-button:hover) {
-    background: color-mix(in srgb, var(--mcp-accent, #7c5cfc) 38%, transparent);
-    border-color: var(--mcp-accent, #7c5cfc);
-    box-shadow: 0 0 12px var(--mcp-accent-faint);
   }
 
   :global(.fc .fc-button) {

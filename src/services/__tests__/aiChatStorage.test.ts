@@ -7,7 +7,13 @@ import {
   loadAiChatSnapshot,
   saveAiChatSnapshot,
   parseSnapshot,
+  parseStore,
   resolveSnapshotFiles,
+  createAiChatSession,
+  saveAiChatSession,
+  deleteAiChatSession,
+  loadAiChatStore,
+  sessionTitleFrom,
   type AiChatSnapshot,
 } from "../aiChatStorage";
 
@@ -150,5 +156,89 @@ describe("resolveSnapshotFiles", () => {
     );
     expect(files.map((f) => f.path)).toEqual(["a.md"]);
     expect(pinnedPaths.size).toBe(0);
+  });
+});
+
+describe("multi-session store", () => {
+  it("derives a picker title from the first user message", () => {
+    expect(
+      sessionTitleFrom(
+        [
+          { role: "user", text: "  plan   the   week \nplease" },
+          { role: "assistant", text: "ok" },
+        ],
+        "ctx",
+      ),
+    ).toBe("plan the week please");
+    expect(sessionTitleFrom([], "My notes")).toBe("My notes");
+  });
+
+  it("migrates a v1 single snapshot into one session", () => {
+    const store = parseStore({
+      files: ["a.md"],
+      pinnedPaths: ["a.md"],
+      contextLabel: "a",
+      messages: [{ role: "user", text: "hello there" }],
+    });
+    expect(store.sessions).toHaveLength(1);
+    expect(store.activeId).toBe(store.sessions[0].id);
+    expect(store.sessions[0].title).toBe("hello there");
+    expect(store.sessions[0].messages).toEqual([
+      { role: "user", text: "hello there", thinking: undefined },
+    ]);
+  });
+
+  it("keeps several sessions and switches the active one", async () => {
+    const app = createMockApp();
+    const empty = { version: 2 as const, activeId: null, sessions: [] };
+    const first = createAiChatSession({
+      files: [],
+      pinnedPaths: [],
+      contextLabel: "",
+      messages: [{ role: "user", text: "first chat" }],
+    });
+    const store1 = await saveAiChatSession(app, empty, first);
+    const second = createAiChatSession({
+      files: [],
+      pinnedPaths: [],
+      contextLabel: "",
+      messages: [{ role: "user", text: "second chat" }],
+    });
+    const store2 = await saveAiChatSession(app, store1, second);
+    expect(store2.sessions).toHaveLength(2);
+    expect(store2.activeId).toBe(second.id);
+
+    const loaded = await loadAiChatStore(app);
+    expect(loaded.sessions.map((s) => s.title).sort()).toEqual([
+      "first chat",
+      "second chat",
+    ]);
+    expect(loaded.activeId).toBe(second.id);
+
+    const afterDelete = await deleteAiChatSession(app, loaded, second.id);
+    expect(afterDelete.sessions).toHaveLength(1);
+    expect(afterDelete.activeId).toBe(first.id);
+    expect((await loadAiChatStore(app)).sessions).toHaveLength(1);
+  });
+
+  it("parses a v2 store payload and validates activeId", () => {
+    const store = parseStore({
+      version: 2,
+      activeId: "missing",
+      sessions: [
+        {
+          id: "s1",
+          title: "one",
+          updatedAt: 10,
+          files: [],
+          pinnedPaths: [],
+          contextLabel: "",
+          messages: [{ role: "user", text: "a" }],
+        },
+      ],
+    });
+    expect(store.activeId).toBe("s1");
+    expect(store.sessions).toHaveLength(1);
+    expect(parseStore({ sessions: "nope" }).sessions).toHaveLength(0);
   });
 });

@@ -31,6 +31,13 @@ describe("CHAT_TOOLS", () => {
         "create_task",
         "list_tasks",
         "update_task",
+        "delete_task",
+        "list_projects",
+        "get_day_load",
+        "create_workout_plan",
+        "extract_tasks",
+        "generate_subtasks",
+        "summarize_notes",
         "search_notes",
         "read_note",
       ]),
@@ -300,6 +307,13 @@ describe("executeChatTool / smoke", () => {
       create_task: { title: "Smoke task", date: "2026-07-10" },
       list_tasks: {},
       update_task: { taskId: "Smoke task", priority: "high" },
+      delete_task: { taskId: "Smoke task" },
+      list_projects: {},
+      get_day_load: { dateFrom: "2026-07-10" },
+      create_workout_plan: { goal: "health" },
+      extract_tasks: { path: "x" },
+      generate_subtasks: { taskId: "Smoke task" },
+      summarize_notes: { path: "x" },
       search_notes: { query: "x" },
       read_note: { path: "x" },
       create_note: { title: "Smoke note", folder: "Smoke" },
@@ -420,5 +434,163 @@ describe("executeChatTool / create_note & append_note", () => {
       args: { path: "Ghost", content: "x" },
     });
     expect(res.output).toMatch(/create_note/i);
+  });
+});
+
+describe("executeChatTool / delete_task", () => {
+  beforeEach(() => {
+    tasks.set([makeTask({ id: "t1", title: "Buy milk", dateUID: "day-2026-07-10" })]);
+    projects.set([]);
+  });
+
+  it("refuses to delete without confirm:true", async () => {
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "delete_task",
+      args: { taskId: "t1" },
+    });
+    expect(res.output).toMatch(/confirm/i);
+    expect(get(tasks)).toHaveLength(1);
+  });
+
+  it("deletes when the user confirmed", async () => {
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "delete_task",
+      args: { taskId: "t1", confirm: true },
+    });
+    expect(get(tasks)).toHaveLength(0);
+    expect(res.notice).toContain("Buy milk");
+    expect(typeof res.undo).toBe("function");
+  });
+});
+
+describe("executeChatTool / list_projects & get_day_load", () => {
+  it("lists project names", async () => {
+    projects.set([
+      {
+        id: "p1",
+        name: "Work",
+        color: "#fff",
+        icon: "",
+        folder: "Work",
+        archived: false,
+        sortOrder: 0,
+        createdAt: 1,
+      },
+    ]);
+    const res = await executeChatTool(app, { id: "1", name: "list_projects", args: {} });
+    expect(res.output).toContain("Work");
+    expect(res.output).toContain("p1");
+  });
+
+  it("summarizes busy blocks for the day", async () => {
+    tasks.set([
+      makeTask({
+        id: "a",
+        title: "Standup",
+        dateUID: "day-2026-07-10",
+        scheduledTime: "10:00",
+        endTime: "10:30",
+      }),
+    ]);
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "get_day_load",
+      args: { dateFrom: "2026-07-10" },
+    });
+    expect(res.output).toContain("2026-07-10");
+    expect(res.output).toContain("10:00-10:30");
+  });
+
+  it("reports a free day", async () => {
+    tasks.set([]);
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "get_day_load",
+      args: { dateFrom: "2026-07-10", dateTo: "2026-07-10" },
+    });
+    expect(res.output).toContain("free");
+  });
+});
+
+describe("executeChatTool / update_task extras", () => {
+  beforeEach(() => {
+    tasks.set([makeTask({ id: "t1", title: "Buy milk", dateUID: "day-2026-07-10" })]);
+    projects.set([
+      {
+        id: "p1",
+        name: "Errands",
+        color: "#fff",
+        icon: "",
+        folder: null,
+        archived: false,
+        sortOrder: 0,
+        createdAt: 1,
+      },
+    ]);
+  });
+
+  it("sets project and estimatedMinutes", async () => {
+    await executeChatTool(app, {
+      id: "1",
+      name: "update_task",
+      args: { taskId: "t1", project: "Errands", estimatedMinutes: 45 },
+    });
+    const t = get(tasks)[0];
+    expect(t.projectId).toBe("p1");
+    expect(t.estimatedTime).toBe(45);
+  });
+
+  it("filters list_tasks by project and query", async () => {
+    tasks.set([
+      makeTask({ id: "a", title: "Buy milk", dateUID: "day-2026-07-10", projectId: "p1" }),
+      makeTask({ id: "b", title: "Write code", dateUID: "day-2026-07-10" }),
+    ]);
+    const byProj = await executeChatTool(app, {
+      id: "1",
+      name: "list_tasks",
+      args: { project: "Errands" },
+    });
+    expect(byProj.output).toContain("Buy milk");
+    expect(byProj.output).not.toContain("Write code");
+
+    const byQuery = await executeChatTool(app, {
+      id: "2",
+      name: "list_tasks",
+      args: { query: "code" },
+    });
+    expect(byQuery.output).toContain("Write code");
+    expect(byQuery.output).not.toContain("Buy milk");
+  });
+});
+
+describe("executeChatTool / create_workout_plan questionnaire", () => {
+  beforeEach(() => {
+    tasks.set([]);
+    projects.set([]);
+  });
+
+  it("returns interview questions when the profile is incomplete", async () => {
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "create_workout_plan",
+      args: { goal: "health" },
+    });
+    expect(res.output).toMatch(/questionnaire/i);
+    expect(res.output).toContain("level");
+    expect(res.output).toContain("daysOfWeek");
+    expect(get(tasks)).toHaveLength(0);
+  });
+
+  it("lists every missing required field", async () => {
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "create_workout_plan",
+      args: {},
+    });
+    for (const field of ["goal", "level", "location", "daysOfWeek", "sessionMinutes"]) {
+      expect(res.output).toContain(field);
+    }
   });
 });

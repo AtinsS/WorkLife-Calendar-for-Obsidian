@@ -129,7 +129,7 @@ export class KanbanBoardModal extends CustomModal {
       // project-bound / existing board: name + icon mirror the source (read-only label)
       const nameRow = this.contentEl.createDiv("kbm-field");
       nameRow.createEl("label", { text: tRaw("kanban.boardName"), cls: "kbm-label" });
-      nameRow.createEl("div", { text: `${this.draftIcon} ${this.draftName}`, cls: "kbm-static-name" });
+      nameRow.createDiv({ text: `${this.draftIcon} ${this.draftName}`, cls: "kbm-static-name" });
     } else {
       // create mode: a project is required — the board becomes the project's board
       const projRow = this.contentEl.createDiv("kbm-field");

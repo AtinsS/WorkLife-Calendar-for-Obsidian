@@ -15,7 +15,7 @@
  */
 
 import type CalendarPlugin from "../../main";
-import type { TAbstractFile, TFile } from "obsidian";
+import { Platform, TFile } from "obsidian";
 import {
   LAN_PATH_HELLO,
   LAN_PATH_NOTES_BATCH,
@@ -29,7 +29,6 @@ import {
   SYNC_SCHEMA,
   bearerToken,
   isStatePatch,
-  isSyncState,
   normalizeNotePath,
   noteContentHash,
   tokenMatches,
@@ -74,7 +73,7 @@ interface ReqLike {
   method?: string;
   url?: string;
   headers: Record<string, string | string[] | undefined>;
-  on(ev: "data", cb: (chunk: Buffer) => void): void;
+  on(ev: "data", cb: (chunk: Uint8Array) => void): void;
   on(ev: "end", cb: () => void): void;
 }
 interface ResLike {
@@ -86,23 +85,27 @@ interface ResLike {
 export class LanSyncServer {
   private server: { listen(port: number, cb: () => void): void; close(cb?: () => void): void } | null = null;
   private status: LanSyncServerStatus = { running: false, port: 0 };
+  private lanUrlsCache: string[] = [];
 
   constructor(private plugin: CalendarPlugin) {
     this.loadBookkeeping();
   }
 
   getStatus(): LanSyncServerStatus {
-    return { ...this.status, urls: this.status.running ? LanSyncServer.lanUrls(this.status.port) : undefined };
+    return {
+      ...this.status,
+      urls: this.status.running ? this.lanUrlsCache : undefined,
+    };
   }
 
   /**
    * Phone-connectable URLs: every non-internal IPv4 of this machine.
-   * Lazy-requires `os` (desktop only).
+   * Dynamic import of Node `os` (desktop only).
    */
-  static lanUrls(port: number): string[] {
+  private static async lanUrls(port: number): Promise<string[]> {
+    if (!Platform.isDesktop) return [`http://127.0.0.1:${port}`];
     try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const os = require("os") as typeof import("os");
+      const os = await import("os");
       const out: string[] = [];
       const nets = os.networkInterfaces();
       for (const list of Object.values(nets)) {
@@ -120,16 +123,17 @@ export class LanSyncServer {
 
   /** Start listening. Resolves when the socket is bound. */
   async start(port: number, token: string): Promise<void> {
+    if (!Platform.isDesktop) {
+      throw new Error("LAN sync: desktop only");
+    }
     this.stop();
     if (!token) {
       this.status = { running: false, port, error: "no-token" };
       throw new Error("LAN sync: токен не задан");
     }
-    // Desktop only — Node builtins are absent on Obsidian mobile.
-    // Lazy require keeps the module loadable everywhere.
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const http = require("http") as HttpLike;
+    const http = (await import("http")) as unknown as HttpLike;
     this.status = { running: false, port };
+    this.lanUrlsCache = await LanSyncServer.lanUrls(port);
 
     const server = http.createServer((req, res) => {
       void this.handle(req, res, token);
@@ -179,9 +183,7 @@ export class LanSyncServer {
     try {
       // auth on everything
       const auth = req.headers.authorization ?? req.headers.Authorization;
-      const provided = bearerToken(
-        Array.isArray(auth) ? auth[0] : (auth as string | undefined),
-      );
+      const provided = bearerToken(Array.isArray(auth) ? auth[0] : auth);
       if (!tokenMatches(provided, token)) {
         this.send(res, 401, { ok: false, error: "unauthorized" } satisfies LanErrorResponse);
         return;
@@ -459,9 +461,9 @@ export class LanSyncServer {
   }
 
   private async deleteNote(path: string): Promise<boolean> {
-    const file = this.plugin.app.vault.getAbstractFileByPath(path) as TAbstractFile | null;
-    if (!file || !("stat" in file)) return false;
-    await this.plugin.app.vault.trash(file, true);
+    const file = this.plugin.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) return false;
+    await this.plugin.app.fileManager.trashFile(file);
     return true;
   }
 
@@ -480,7 +482,7 @@ export class LanSyncServer {
 
   private loadBookkeeping(): void {
     try {
-      const raw = globalThis.localStorage?.getItem(this.storageKey());
+      const raw = window.localStorage?.getItem(this.storageKey());
       if (!raw) return;
       const parsed = JSON.parse(raw) as {
         tombstones?: Tombstone[];
@@ -495,7 +497,7 @@ export class LanSyncServer {
 
   private saveBookkeeping(): void {
     try {
-      globalThis.localStorage?.setItem(
+      window.localStorage?.setItem(
         this.storageKey(),
         JSON.stringify({ tombstones: this.tombstones, baseIndex: this.baseIndex }),
       );
@@ -516,9 +518,9 @@ export class LanSyncServer {
 
   private readBody(req: ReqLike): Promise<string> {
     return new Promise((resolve, reject) => {
-      const chunks: Buffer[] = [];
+      const chunks: Uint8Array[] = [];
       let size = 0;
-      req.on("data", (chunk: Buffer) => {
+      req.on("data", (chunk: Uint8Array) => {
         size += chunk.length;
         if (size > MAX_BODY_BYTES) {
           reject(new Error("payload too large"));
@@ -526,7 +528,16 @@ export class LanSyncServer {
         }
         chunks.push(chunk);
       });
-      req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      req.on("end", () => {
+        const total = chunks.reduce((n, c) => n + c.length, 0);
+        const joined = new Uint8Array(total);
+        let offset = 0;
+        for (const c of chunks) {
+          joined.set(c, offset);
+          offset += c.length;
+        }
+        resolve(new TextDecoder("utf-8").decode(joined));
+      });
     });
   }
 }

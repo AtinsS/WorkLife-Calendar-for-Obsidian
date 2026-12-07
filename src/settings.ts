@@ -174,10 +174,6 @@ export interface ISettings {
   panelBlur?: number;
   /** Extra panel padding scale: 0 = compact, 100 = airy */
   panelDensity?: number;
-  /** Chat bubble background (user) */
-  chatUserBg?: string;
-  /** Chat bubble background (assistant) */
-  chatBotBg?: string;
 
   // Overdue task carry-over
   carryOverOverdue?: boolean;
@@ -370,8 +366,6 @@ export const defaultSettings = Object.freeze({
   panelRadius: 16,
   panelBlur: 0,
   panelDensity: 50,
-  chatUserBg: "#16161f",
-  chatBotBg: "#22222b",
 
   carryOverOverdue: true,
   autoStartTimerOnWork: true,
@@ -534,24 +528,7 @@ export function applyPanelShape(options: {
   root.style.setProperty("--mcp-panel-pad-scale", String(Number(padScale.toFixed(2))));
 }
 
-/** Chat bubble backgrounds — hex → rgba vars used by .ai-ask-msg-body. */
-export function applyChatBubbleColors(userBg?: string, botBg?: string): void {
-  const root = document.documentElement;
-  const rgb = (hex: string): string => {
-    const h = hex.replace("#", "");
-    return `${parseInt(h.slice(0, 2), 16)}, ${parseInt(h.slice(2, 4), 16)}, ${parseInt(h.slice(4, 6), 16)}`;
-  };
-  if (userBg) {
-    const c = rgb(userBg);
-    root.style.setProperty("--mcp-chat-user-bg", `rgba(${c}, 0.92)`);
-    root.style.setProperty("--mcp-chat-user-border", `rgba(${c}, 1)`);
-  }
-  if (botBg) {
-    const c = rgb(botBg);
-    root.style.setProperty("--mcp-chat-bot-bg", `rgba(${c}, 0.88)`);
-    root.style.setProperty("--mcp-chat-bot-border", `rgba(${c}, 1)`);
-  }
-}
+/** User message bubble colors are static (CSS `--mcp-chat-user-bg`) — no settings. */
 
 export function applyAllColors(options: ISettings): void {
   const root = document.documentElement;
@@ -2349,7 +2326,7 @@ export class CalendarSettingsTab extends PluginSettingTab {
       .addButton((btn) => {
         btn.setButtonText(tRaw("settings.sync.lanTokenGenerate")).onClick(async () => {
           const bytes = new Uint8Array(16);
-          (globalThis.crypto ?? ({} as Crypto)).getRandomValues?.(bytes);
+          (window.crypto ?? ({} as Crypto)).getRandomValues?.(bytes);
           const token = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
           await this.plugin.writeOptions({ lanSyncToken: token });
           this.render();
@@ -2360,9 +2337,7 @@ export class CalendarSettingsTab extends PluginSettingTab {
     if (status?.running) {
       this.note(card, tRaw("settings.sync.lanRunning"), "wl-settings-note");
       for (const url of status.urls ?? []) {
-        const row = this.note(card, url, "wl-settings-note");
-        row.style.fontFamily = "monospace";
-        row.style.userSelect = "all";
+        this.note(card, url, "wl-settings-note wl-settings-note-mono");
       }
     } else if (status?.error) {
       this.note(card, `${tRaw("settings.sync.lanError")}: ${status.error}`, "wl-settings-note");
@@ -3113,31 +3088,6 @@ export class CalendarSettingsTab extends PluginSettingTab {
       this.addChatSettings(actionsChat);
     }
 
-    // Chat bubble colors — visible even when chat is off so appearance stays editable
-    new Setting(actionsChat)
-      .setName(tRaw("settings.ai.chatUserBg"))
-      .setDesc(tRaw("settings.ai.chatUserBgDesc"))
-      .addColorPicker((picker) => {
-        picker
-          .setValue(this.plugin.options.chatUserBg || "#16161f")
-          .onChange(async (value) => {
-            await this.plugin.writeOptions({ chatUserBg: value });
-            applyChatBubbleColors(value, this.plugin.options.chatBotBg);
-          });
-      });
-
-    new Setting(actionsChat)
-      .setName(tRaw("settings.ai.chatBotBg"))
-      .setDesc(tRaw("settings.ai.chatBotBgDesc"))
-      .addColorPicker((picker) => {
-        picker
-          .setValue(this.plugin.options.chatBotBg || "#22222b")
-          .onChange(async (value) => {
-            await this.plugin.writeOptions({ chatBotBg: value });
-            applyChatBubbleColors(this.plugin.options.chatUserBg, value);
-          });
-      });
-
     const actionsNotes = this.section(container, {
       title: tRaw("settings.ai.sectionActionsNotes"),
       icon: "file-text",
@@ -3224,7 +3174,6 @@ export class CalendarSettingsTab extends PluginSettingTab {
       icon: "calendar-check",
     });
     this.addCompactToggle(actionsSchedule, "aiWorkoutEnabled", "workoutEnabled", "workoutEnabledDesc");
-    this.addCompactToggle(actionsSchedule, "aiScheduleActionsEnabled", "scheduleActionsEnabled", "scheduleActionsEnabledDesc");
 
     // ── 5. Privacy ───────────────────────────────────────────────────────
     const url = resolveAiConnection(this.plugin.options).url.toLowerCase();
@@ -3303,7 +3252,6 @@ export class CalendarSettingsTab extends PluginSettingTab {
         slider
           .setLimits(0, 2, 0.1)
           .setValue(temperature)
-          .setDynamicTooltip()
           .onChange(async (value) => {
             await this.plugin.writeOptions({ aiChatTemperature: value });
             slider.sliderEl
@@ -3321,7 +3269,6 @@ export class CalendarSettingsTab extends PluginSettingTab {
         slider
           .setLimits(0, 1, 0.05)
           .setValue(topP)
-          .setDynamicTooltip()
           .onChange(async (value) => {
             await this.plugin.writeOptions({ aiChatTopP: value });
             slider.sliderEl

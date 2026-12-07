@@ -8,8 +8,6 @@
   import { get } from "svelte/store";
   import { getActiveTimer, formatDuration, formatEstimate } from "./TimerManager";
   import { t } from "../i18n";
-  import { settings } from "../ui/stores";
-  import { errorMessage } from "../utils/sanitize";
 
   export let task: ITask;
   export let appInstance: App;
@@ -174,26 +172,6 @@
 
   // Actions menu
   let showActionsMenu = false;
-  let splittingSubtasks = false;
-
-  function optsAiSubtasksEnabled(): boolean {
-    if (typeof window !== "undefined" && window.innerWidth <= 768) return false;
-    const opts = get(settings) as { ollamaEnabled?: boolean; aiSubtasksEnabled?: boolean };
-    return opts.ollamaEnabled === true && opts.aiSubtasksEnabled !== false;
-  }
-
-  async function handleAiSubtasks() {
-    if (splittingSubtasks) return;
-    splittingSubtasks = true;
-    try {
-      const { splitTaskIntoSubtasks } = await import("../services/aiSubtasks");
-      await splitTaskIntoSubtasks(appInstance, task);
-    } catch (e) {
-      alert(get(t)("ai.summaryError", { error: errorMessage(e) }));
-    } finally {
-      splittingSubtasks = false;
-    }
-  }
 
   function openContextMenu(e: MouseEvent) {
     e.preventDefault();
@@ -247,9 +225,6 @@
       items.push({ label: translate("tasks.item.markDone"), action: () => { dispatch("complete", { task }); } });
       items.push({ label: translate("tasks.item.markFailed"), action: () => { quickStatus("failed"); } });
       items.push({ divider: true });
-      if (optsAiSubtasksEnabled()) {
-        items.push({ label: translate("ai.contextMenuSubtasks"), action: () => { void handleAiSubtasks(); } });
-      }
       items.push({ label: showChecklist ? translate("tasks.item.hideSubtasks") : translate("tasks.item.subtasks"), action: () => { showChecklist = !showChecklist; } });
       items.push({ label: translate("tasks.item.edit"), action: () => { handleEdit(); } });
       items.push({ label: translate("tasks.item.delete"), action: () => { handleDelete(); }, danger: true });

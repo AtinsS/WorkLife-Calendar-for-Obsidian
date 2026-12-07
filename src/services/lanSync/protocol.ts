@@ -194,7 +194,7 @@ export function noteContentHash(content: string): string {
  */
 export function normalizeNotePath(raw: string | undefined | null): string | null {
   if (!raw || typeof raw !== "string") return null;
-  let p = raw.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  const p = raw.trim().replace(/\\/g, "/").replace(/^\/+/, "");
   if (!p) return null;
   const parts = p.split("/").filter((s) => s.length > 0 && s !== ".");
   if (parts.length === 0 || parts.some((s) => s === "..")) return null;

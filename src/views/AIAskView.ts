@@ -3,7 +3,7 @@ import type { TFile } from "obsidian";
 import { VIEW_TYPE_AI_ASK } from "../constants";
 import { tRaw } from "../i18n";
 import { AiAskChat, type AskSelection } from "../services/AiAskChat";
-import { loadAiChatSnapshot } from "../services/aiChatStorage";
+import { loadAiChatStore } from "../services/aiChatStorage";
 
 /**
  * Detached "Ask AI" chat window (Obsidian popout leaf).
@@ -73,14 +73,14 @@ export default class AIAskView extends ItemView {
     const container = this.containerEl.children[1] as HTMLElement;
     container.empty();
     container.addClass("ai-ask-view");
-    const restored = await loadAiChatSnapshot(this.app);
+    const store = await loadAiChatStore(this.app);
     this.chat = new AiAskChat(
       this.app,
       container,
       this.pendingFiles ?? undefined,
       this.pendingLabel,
-      restored,
     );
+    this.chat.attachStore(store);
     this.chat.onContextChange = (files, label) => {
       this.pendingFiles = files;
       this.pendingLabel = label;
@@ -89,7 +89,7 @@ export default class AIAskView extends ItemView {
     this.pendingFiles = state.files;
     this.pendingLabel = state.label;
     this.chat.mount();
-    if (restored) {
+    if (store.activeId) {
       // Obsidian re-fires file-open for the note that was active before the
       // restart; that must not wipe the just-restored chat context.
       this.followSuppressedUntil = Date.now() + 2000;

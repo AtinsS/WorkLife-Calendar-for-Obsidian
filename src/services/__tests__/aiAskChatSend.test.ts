@@ -24,6 +24,16 @@ jest.mock("../aiChatTools", () => ({
 jest.mock("../aiChatStorage", () => ({
   ...(jest.requireActual("../aiChatStorage") as Record<string, unknown>),
   saveAiChatSnapshot: jest.fn().mockResolvedValue(undefined),
+  saveAiChatSession: jest.fn().mockResolvedValue({
+    version: 2,
+    activeId: "s1",
+    sessions: [],
+  }),
+  loadAiChatStore: jest.fn().mockResolvedValue({
+    version: 2,
+    activeId: null,
+    sessions: [],
+  }),
 }));
 
 const streamMock = streamAiChat as jest.MockedFunction<typeof streamAiChat>;
@@ -209,11 +219,11 @@ describe("AiAskChat.send — tool loop", () => {
     chat.prefill("loop forever");
     await chat.send();
 
-    // 3 tool batches + 1 final round without tools.
-    expect(streamMock).toHaveBeenCalledTimes(4);
-    const lastOpts = streamMock.mock.calls[3][3];
+    // 5 tool batches + 1 final round without tools.
+    expect(streamMock).toHaveBeenCalledTimes(6);
+    const lastOpts = streamMock.mock.calls[5][3];
     expect(lastOpts?.tools).toBeUndefined();
-    expect(toolExecMock).toHaveBeenCalledTimes(3);
+    expect(toolExecMock).toHaveBeenCalledTimes(5);
 
     const saved = (chat as unknown as { messages: Array<{ text: string; tools?: string[] }> }).messages;
     expect(saved[saved.length - 1].text).toBe("final answer");
@@ -229,10 +239,10 @@ describe("AiAskChat.send — tool loop", () => {
     const { chat } = makeChat();
     chat.prefill("hi");
     await chat.send();
-    // 3 tool batches on tool-offering rounds; the 4th (no-tools) round must not
+    // 5 tool batches on tool-offering rounds; the 6th (no-tools) round must not
     // spawn another batch — its hallucinated call is dropped and the loop ends.
-    expect(streamMock).toHaveBeenCalledTimes(4);
-    expect(toolExecMock).toHaveBeenCalledTimes(3);
+    expect(streamMock).toHaveBeenCalledTimes(6);
+    expect(toolExecMock).toHaveBeenCalledTimes(5);
     const saved = (chat as unknown as { messages: Array<{ text: string }> }).messages;
     expect(saved[saved.length - 1].text).toBe("done without tools");
     expect(chat.isRunning).toBe(false);
@@ -323,9 +333,9 @@ describe("AiAskChat.send — token usage", () => {
     expect(root.querySelector(".ai-ask-tokens-text")?.textContent).toContain("100");
 
     // New chat drops the history and the total with it.
-    const barButtons = root.querySelectorAll(".ai-ask-bar-btn");
-    // "New chat" is the first ghost button in the bar.
-    (barButtons[0] as HTMLButtonElement).click();
+    const newChatBtn = root.querySelector('.ai-ask-icon-btn[title="New chat"], .ai-ask-icon-btn[title="Новый чат"]') as HTMLButtonElement;
+    expect(newChatBtn).toBeTruthy();
+    newChatBtn.click();
     expect(root.querySelector(".ai-ask-tokens-text")?.textContent).toContain("—");
     expect(chat.isRunning).toBe(false);
   });
@@ -337,6 +347,30 @@ describe("AiAskChat.send — token usage", () => {
     await chat.send();
     expect(root.querySelector(".ai-ask-msg-usage")).toBeNull();
     expect(root.querySelector(".ai-ask-tokens-text")?.textContent).toContain("—");
+  });
+});
+
+describe("AiAskChat composer chrome", () => {
+  it("shows @-mention and tools controls and opens the mention popup", () => {
+    const { chat, root } = makeChat();
+    const toolsBtn = root.querySelector(".ai-ask-tools-btn");
+    expect(toolsBtn?.textContent).toBeTruthy();
+
+    const mentionBtn = Array.from(root.querySelectorAll(".ai-ask-tools-btn")).find((b) =>
+      (b.textContent || "").trim() === "@",
+    ) as HTMLButtonElement | undefined;
+    expect(mentionBtn).toBeTruthy();
+    mentionBtn?.click();
+
+    const popup = root.querySelector(".ai-ask-mention");
+    expect(popup).toBeTruthy();
+
+    // Typing @ in the composer also opens the picker.
+    const input = root.querySelector(".ai-ask-input") as HTMLTextAreaElement;
+    input.value = "look at @";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(root.querySelector(".ai-ask-mention")).toBeTruthy();
+    expect(chat.isRunning).toBe(false);
   });
 });
 

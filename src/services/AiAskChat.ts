@@ -16,9 +16,15 @@ import {
   streamAiChat,
   type AiChatMessage,
   type AiTokenUsage,
-  type AiToolCall,
 } from "./aiProvider";
-import { CHAT_TOOLS, executeChatTool } from "./aiChatTools";
+import {
+  buildChatSystemPrompt,
+  resolveChatStyle,
+  runChatAgent,
+  type ChatStyle,
+} from "./chatAgent";
+import { CHAT_TOOLS } from "./aiChatTools";
+import { openChatPicker } from "./ChatPickerModal";
 import {
   analyzeModelInternetSupport,
   buildSearchPlanPrompt,
@@ -34,8 +40,13 @@ import { errorMessage } from "../utils/sanitize";
 import { renderInline, renderMarkdown } from "../ui/markdown";
 import { showTypingDots, showModelCaption } from "../ui/typingDots";
 import {
-  saveAiChatSnapshot,
+  saveAiChatSession,
+  deleteAiChatSession,
+  createAiChatSession,
   resolveSnapshotFiles,
+  sessionTitleFrom,
+  type AiChatSession,
+  type AiChatStore,
   type AiChatSnapshot,
   type ChatMsg,
 } from "./aiChatStorage";
@@ -44,34 +55,11 @@ const MAX_CONTEXT_CHARS = 14000;
 const MAX_FILES = 12;
 const MAX_MSG_CHARS = 6000;
 const MAX_SELECTION_CHARS = 4000;
-/** Cap on model→tool→model round-trips per user message (runaway guard). */
-const MAX_TOOL_ROUNDS = 3;
-
-export type ChatStyle = "open" | "brainstorm" | "advisor";
-
-/** Base system prompts per chat style. User tone / about / name are appended on top. */
-const CHAT_STYLE_SYSTEM: Record<ChatStyle, string> = {
-  open: "You are a helpful AI assistant inside an Obsidian plugin. Stay grounded in the provided note context when it is present. Reply in the user's language. Use light markdown (short paragraphs, bullets, **bold**). Be concise and practical — this is a live conversation, not a report.",
-  brainstorm:
-    "You are a collaborative brainstorming partner inside an Obsidian plugin. Stay grounded in the provided note context when it is present. Think out loud with the user: ask clarifying questions when useful, offer alternatives, challenge assumptions. Reply in the user's language. Use light markdown (short paragraphs, bullets, **bold**). Be concise but substantive — this is a live conversation, not a report.",
-  advisor:
-    "You are a decision advisor inside an Obsidian plugin. The user often asks whether to take an action. Stay grounded in the provided note context when it is present. Lead with a clear recommendation (yes / no / depends), then the main pros, cons and risks. Ask at most one clarifying question, and only when the answer truly depends on it. Reply in the user's language. Use light markdown (short paragraphs, bullets, **bold**). Be concise and decisive — this is a live conversation, not a report.",
-};
-
-function resolveChatStyle(raw: string | undefined): ChatStyle {
-  return raw === "brainstorm" || raw === "advisor" ? raw : "open";
-}
 
 const STYLE_LABEL_KEY: Record<ChatStyle, string> = {
   open: "ai.askQa.styleOpen",
   brainstorm: "ai.askQa.styleBrainstorm",
   advisor: "ai.askQa.styleAdvisor",
-};
-
-const STYLE_HINT_KEY: Record<ChatStyle, string> = {
-  open: "ai.askQa.styleOpenHint",
-  brainstorm: "ai.askQa.styleBrainstormHint",
-  advisor: "ai.askQa.styleAdvisorHint",
 };
 
 /** Persist chat style via the plugin when available; always update the store. */
@@ -155,7 +143,6 @@ export class AiAskChat {
   private stopBtn: HTMLButtonElement | null = null;
   private statusEl: HTMLElement | null = null;
   private streamBodyEl: HTMLElement | null = null;
-  private contextChipEl: HTMLElement | null = null;
   private modelCaptionEl: HTMLElement | null = null;
   private selectionChipEl: HTMLElement | null = null;
   private chipsRowEl: HTMLElement | null = null;
@@ -171,6 +158,19 @@ export class AiAskChat {
   private lastWebSources: Array<{ title: string; url: string; snippet: string }> = [];
   /** Why the last turn has (no) web context — drives the system-prompt wording. */
   private lastWebOutcome: "off" | "skipped" | "empty" | "ok" = "off";
+  /** Inverse of the last successful write-tool batch (chat Undo). */
+  private lastToolUndo: (() => void | Promise<void>) | null = null;
+  private undoBtnEl: HTMLElement | null = null;
+  /** Multi-session store (persisted as calendar-data/aiChat.json). */
+  private store: AiChatStore = { version: 2, activeId: null, sessions: [] };
+  private sessionId = "";
+  private sessionPickerEl: HTMLElement | null = null;
+  private liveToolsEl: HTMLElement | null = null;
+  /** @-mention popup over the composer. */
+  private mentionEl: HTMLElement | null = null;
+  private mentionQuery = "";
+  private mentionIndex = 0;
+  private mentionItems: TFile[] = [];
 
   constructor(
     app: App,
@@ -210,14 +210,191 @@ export class AiAskChat {
     return { files: this.files, label: this.contextLabel };
   }
 
-  /** Snapshot the chat to the vault so it survives Obsidian restarts. */
+  /** Snapshot the active session so it survives Obsidian restarts. */
   private persistState(): void {
-    void saveAiChatSnapshot(this.app, {
+    const session: AiChatSession = createAiChatSession({
+      id: this.sessionId || undefined,
+      title: sessionTitleFrom(this.messages, this.contextLabel),
       files: this.files.map((f) => f.path),
       pinnedPaths: [...this.pinnedPaths],
       contextLabel: this.contextLabel,
       messages: this.messages,
+      updatedAt: Date.now(),
     });
+    this.sessionId = session.id;
+    void saveAiChatSession(this.app, this.store, session).then((next) => {
+      this.store = next;
+      this.renderSessionPicker();
+    });
+  }
+
+  /** Attach the multi-session store (called once from the view after load). */
+  attachStore(store: AiChatStore, sessionId?: string): void {
+    this.store = store;
+    const active =
+      store.sessions.find((s) => s.id === (sessionId ?? store.activeId)) ??
+      store.sessions[0] ??
+      null;
+    if (active) {
+      this.sessionId = active.id;
+      const resolved = resolveSnapshotFiles(this.app, active);
+      this.files = resolved.files;
+      this.pinnedPaths = resolved.pinnedPaths;
+      this.contextLabel = active.contextLabel || labelForFiles(this.files);
+      this.messages = active.messages;
+    } else if (!this.sessionId) {
+      this.sessionId = createAiChatSession({
+        files: [],
+        pinnedPaths: [],
+        contextLabel: "",
+        messages: [],
+      }).id;
+    }
+  }
+
+  /** Start a fresh conversation (keeps note context, style and toggles). */
+  private newChat(): void {
+    this.abort?.abort();
+    this.abort = null;
+    this.isRunning = false;
+    this.messages = [];
+    this.lastWebSources = [];
+    this.lastWebOutcome = "off";
+    this.lastToolUndo = null;
+    this.streamBodyEl = null;
+    this.sessionId = createAiChatSession({
+      files: this.files.map((f) => f.path),
+      pinnedPaths: [...this.pinnedPaths],
+      contextLabel: this.contextLabel,
+      messages: [],
+    }).id;
+    this.root.removeClass("scanning", "generating");
+    this.setSendRunning(false);
+    this.setStatus("");
+    this.renderMessages();
+    this.renderTokenCounter();
+    this.renderUndoButton();
+    this.renderSessionPicker();
+    this.persistState();
+    this.inputEl?.focus();
+  }
+
+  private async switchSession(id: string): Promise<void> {
+    if (id === this.sessionId) return;
+    if (this.isRunning) {
+      this.abort?.abort();
+      this.abort = null;
+      this.isRunning = false;
+    }
+    const session = this.store.sessions.find((s) => s.id === id);
+    if (!session) return;
+    this.sessionId = session.id;
+    const resolved = resolveSnapshotFiles(this.app, session);
+    this.files = resolved.files;
+    this.pinnedPaths = resolved.pinnedPaths;
+    this.contextLabel = session.contextLabel || labelForFiles(this.files);
+    this.messages = session.messages;
+    this.lastWebSources = [];
+    this.lastWebOutcome = "off";
+    this.lastToolUndo = null;
+    this.streamBodyEl = null;
+    this.root.removeClass("scanning", "generating");
+    this.setSendRunning(false);
+    this.setStatus("");
+    this.renderContextChip();
+    this.renderChips();
+    this.renderMessages();
+    this.renderTokenCounter();
+    this.renderUndoButton();
+    this.renderSessionPicker();
+    this.store = { ...this.store, activeId: session.id };
+    this.persistState();
+    this.inputEl?.focus();
+  }
+
+  private async removeSession(id: string): Promise<void> {
+    if (this.store.sessions.length <= 1) {
+      // Last conversation — just clear it in place.
+      if (id === this.sessionId) this.newChat();
+      return;
+    }
+    if (id === this.sessionId) {
+      const next = this.store.sessions.find((s) => s.id !== id);
+      if (next) await this.switchSession(next.id);
+    }
+    this.store = await deleteAiChatSession(this.app, this.store, id);
+    this.renderSessionPicker();
+  }
+
+  private renderSessionPicker(): void {
+    const el = this.sessionPickerEl;
+    if (!el) return;
+    el.empty();
+    const current =
+      this.store.sessions.find((s) => s.id === this.sessionId) ?? this.store.sessions[0];
+    const title = current?.title || tRaw("ai.askQa.emptyTitle");
+    const btn = el.createEl("button", {
+      cls: "ai-ask-session-btn",
+      attr: {
+        type: "button",
+        title: tRaw("ai.askQa.sessions"),
+        "aria-label": tRaw("ai.askQa.sessions"),
+      },
+    });
+    btn.createSpan({ cls: "ai-ask-session-icon", text: "💬" });
+    btn.createSpan({ cls: "ai-ask-session-title", text: title });
+    btn.createSpan({ cls: "ai-ask-session-caret", text: "▾" });
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      openChatPicker(
+        this.app,
+        this.store.sessions,
+        this.sessionId,
+        (res) => {
+          if (res.newChat) {
+            this.newChat();
+            return;
+          }
+          if (res.sessionId) void this.switchSession(res.sessionId);
+        },
+        (id) => {
+          void this.removeSession(id);
+        },
+      );
+    });
+  }
+
+  private openOverflowMenu(e: MouseEvent): void {
+    const menu = new Menu();
+    menu.addItem((item) => {
+      item
+        .setTitle(tRaw("ai.askQa.copyChat"))
+        .setIcon("copy")
+        .onClick(() => void this.copyChat());
+    });
+    menu.addItem((item) => {
+      item
+        .setTitle(tRaw("ai.askQa.saveChat"))
+        .setIcon("file-down")
+        .onClick(() => void this.saveChatNote());
+    });
+    menu.addSeparator();
+    const styles: ChatStyle[] = ["open", "brainstorm", "advisor"];
+    for (const id of styles) {
+      const active = id === this.chatStyle;
+      menu.addItem((item) => {
+        item
+          .setTitle(`${active ? "✓ " : ""}${tRaw(STYLE_LABEL_KEY[id])}`)
+          .setIcon("sparkle")
+          .onClick(() => {
+            if (this.chatStyle === id) return;
+            this.chatStyle = id;
+            persistChatStyle(this.app, id);
+            this.renderStylePicker();
+          });
+      });
+    }
+    menu.showAtMouseEvent(e);
   }
 
   mount(): void {
@@ -225,24 +402,44 @@ export class AiAskChat {
     this.root.addClass("ai-ask-modal", "ai-ask-window");
 
     const head = this.root.createDiv({ cls: "ai-ask-head" });
-    const icon = head.createDiv({ cls: "ai-sch-head-icon" });
-    icon.createSpan({ text: "💬" });
-    const headText = head.createDiv({ cls: "ai-sch-head-text" });
-    headText.createEl("h2", { text: tRaw("ai.askQa.title"), cls: "ai-sch-title" });
-    const ctx = headText.createDiv({ cls: "ai-ask-context" });
-    this.contextChipEl = ctx;
-    this.renderContextChip();
 
-    // Style switcher on the same row as «Чат с ИИ»
-    this.styleRowEl = head.createDiv({ cls: "ai-ask-styles ai-ask-styles--head" });
+    // Row 1 — session picker is the primary control; actions sit right.
+    const headBar = head.createDiv({ cls: "ai-ask-head-bar" });
+    this.sessionPickerEl = headBar.createDiv({ cls: "ai-ask-session" });
+    this.renderSessionPicker();
+
+    const actions = headBar.createDiv({ cls: "ai-ask-head-actions" });
+    const newChatBtn = actions.createEl("button", {
+      cls: "ai-sch-btn ai-ask-icon-btn",
+      text: "＋",
+      attr: {
+        type: "button",
+        title: tRaw("ai.askQa.newChat"),
+        "aria-label": tRaw("ai.askQa.newChat"),
+      },
+    });
+    newChatBtn.addEventListener("click", () => this.newChat());
+
+    const overflowBtn = actions.createEl("button", {
+      cls: "ai-sch-btn ai-ask-icon-btn",
+      text: "⋯",
+      attr: {
+        type: "button",
+        title: tRaw("ai.askQa.more"),
+        "aria-label": tRaw("ai.askQa.more"),
+      },
+    });
+    overflowBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      this.openOverflowMenu(e);
+    });
+
+    this.styleRowEl = head.createDiv({ cls: "ai-ask-styles ai-ask-styles--head mcp-hidden" });
     this.renderStylePicker();
 
     this.messagesEl = this.root.createDiv({ cls: "ai-ask-messages" });
-    // Restored history must render on open — renderMessages() falls back to the
-    // empty state when there is none.
     this.renderMessages();
     this.bindSelectionToolbar();
-    // Model caption ABOVE the messages field (outside of it) — always visible
     this.modelCaptionEl = this.root.createDiv({ cls: "ai-model-caption-slot" });
     this.messagesEl.before(this.modelCaptionEl);
     this.refreshModelCaption();
@@ -251,71 +448,91 @@ export class AiAskChat {
     this.statusEl.createSpan({ cls: "ai-sch-spinner", attr: { "aria-hidden": "true" } });
     this.statusEl.createSpan({ cls: "ai-sch-status-text", text: "" });
 
-    const bar = this.root.createDiv({ cls: "ai-ask-bar" });
-    // Chat-level actions only — per-message actions live on each bubble
-    const newChatBtn = bar.createEl("button", {
-      cls: "ai-sch-btn ai-sch-btn-ghost ai-ask-bar-btn",
-      text: tRaw("ai.askQa.newChat"),
-      attr: { type: "button" },
-    });
-    newChatBtn.addEventListener("click", () => this.newChat());
+    // ── Solid unified composer (Claude/ChatGPT-style shell, not glass) ──
+    const composer = this.root.createDiv({ cls: "ai-ask-composer-shell" });
 
-    const copyChatBtn = bar.createEl("button", {
-      cls: "ai-sch-btn ai-sch-btn-ghost ai-ask-bar-btn",
-      text: tRaw("ai.askQa.copyChat"),
-      attr: { type: "button" },
-    });
-    copyChatBtn.addEventListener("click", () => void this.copyChat());
-
-    const saveChatBtn = bar.createEl("button", {
-      cls: "ai-sch-btn ai-sch-btn-accent ai-ask-bar-btn",
-      text: tRaw("ai.askQa.saveChat"),
-      attr: { type: "button" },
-    });
-    saveChatBtn.addEventListener("click", () => void this.saveChatNote());
-
-    // Web toggle lives next to Copy/Save at the bottom
-    this.barTogglesEl = bar.createDiv({ cls: "ai-ask-websearch ai-ask-websearch--bar" });
-    this.renderBarToggles();
-
-    // Running session total of spent tokens (sum over the conversation)
-    this.tokenTotalEl = bar.createDiv({ cls: "ai-ask-tokens" });
-    this.renderTokenCounter();
-
-    const composer = this.root.createDiv({ cls: "ai-ask-composer" });
-
-    // Context chips row: note context + removable editor selection
     this.chipsRowEl = composer.createDiv({ cls: "ai-ask-chips" });
     this.renderChips();
 
     this.inputEl = composer.createEl("textarea", {
       cls: "ai-ask-input",
       attr: {
-        rows: "2",
+        rows: "1",
         placeholder: tRaw("ai.askQa.placeholder"),
         spellcheck: "false",
       },
     });
-    this.inputEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        void this.send();
-      }
+    this.inputEl.addEventListener("input", () => {
+      this.autoGrowInput();
+      this.onComposerInput();
+    });
+    this.inputEl.addEventListener("keydown", (e) => this.onComposerKeyDown(e));
+    this.inputEl.addEventListener("blur", () => {
+      // Let a click on the popup land before it unmounts.
+      window.setTimeout(() => this.hideMentionPopup(), 150);
     });
 
-    this.stopBtn = composer.createEl("button", {
-      cls: "ai-sch-btn ai-ask-send",
-      text: tRaw("schedule.aiStop"),
-      attr: { type: "button", disabled: "true" },
-    });
-    this.stopBtn.addEventListener("click", () => this.abort?.abort());
+    const toolsRow = composer.createDiv({ cls: "ai-ask-composer-row" });
 
-    this.sendBtn = composer.createEl("button", {
+    const mentionBtn = toolsRow.createEl("button", {
+      cls: "ai-ask-tools-btn",
+      text: "@",
+      attr: {
+        type: "button",
+        title: tRaw("ai.askQa.mentionBtn"),
+        "aria-label": tRaw("ai.askQa.mentionBtn"),
+      },
+    });
+    mentionBtn.addEventListener("click", () => {
+      const el = this.inputEl;
+      if (!el) return;
+      const caret = el.selectionStart ?? el.value.length;
+      const needsSpace = caret > 0 && !/\s$/.test(el.value.slice(0, caret));
+      const insert = `${needsSpace ? " " : ""}@`;
+      el.value = el.value.slice(0, caret) + insert + el.value.slice(caret);
+      const pos = caret + insert.length;
+      el.setSelectionRange(pos, pos);
+      el.focus();
+      this.autoGrowInput();
+      this.showMentionPopup("");
+    });
+
+    const toolsBtn = toolsRow.createEl("button", {
+      cls: "ai-ask-tools-btn",
+      text: tRaw("ai.askQa.toolsMenu"),
+      attr: {
+        type: "button",
+        title: tRaw("ai.askQa.toolsMenu"),
+        "aria-label": tRaw("ai.askQa.toolsMenu"),
+      },
+    });
+    toolsBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      this.openToolsMenu(e);
+    });
+
+    this.barTogglesEl = toolsRow.createDiv({ cls: "ai-ask-websearch ai-ask-websearch--bar" });
+    this.renderBarToggles();
+
+    this.undoBtnEl = toolsRow.createDiv({ cls: "ai-ask-undo mcp-hidden" });
+    this.renderUndoButton();
+
+    this.tokenTotalEl = toolsRow.createDiv({ cls: "ai-ask-tokens" });
+    this.renderTokenCounter();
+
+    this.sendBtn = toolsRow.createEl("button", {
       cls: "ai-sch-btn ai-sch-btn-primary ai-ask-send",
       text: tRaw("ai.askQa.send"),
-      attr: { type: "button" },
+      attr: { type: "button", disabled: "true" },
     });
-    this.sendBtn.addEventListener("click", () => void this.send());
+    this.sendBtn.addEventListener("click", () => {
+      if (this.isRunning) {
+        this.abort?.abort();
+        return;
+      }
+      void this.send();
+    });
+    this.stopBtn = this.sendBtn;
 
     window.setTimeout(() => this.inputEl?.focus(), 50);
   }
@@ -325,6 +542,7 @@ export class AiAskChat {
     this.abort = null;
     this.isRunning = false;
     this.root.removeClass("scanning", "generating");
+    this.hideMentionPopup();
     this.selToolbarCleanup?.();
     this.selToolbarCleanup = null;
     this.selectionToolbarEl?.remove();
@@ -335,7 +553,6 @@ export class AiAskChat {
     this.stopBtn = null;
     this.statusEl = null;
     this.streamBodyEl = null;
-    this.contextChipEl = null;
     this.styleRowEl = null;
     this.barTogglesEl = null;
     this.tokenTotalEl = null;
@@ -391,75 +608,14 @@ export class AiAskChat {
   }
 
   private renderContextChip(): void {
-    const chip = this.contextChipEl;
-    if (!chip) return;
-    chip.empty();
-    if (this.files.length === 0) {
-      chip.createDiv({ cls: "ai-ask-context-chip", text: this.contextChipText() });
-      return;
-    }
-    for (const file of this.files) {
-      const pinned = this.pinnedPaths.has(file.path);
-      const item = chip.createDiv({ cls: `ai-ask-context-chip${pinned ? " is-pinned" : ""}` });
-      const pinLabel = pinned ? tRaw("ai.askQa.ctxUnpin") : tRaw("ai.askQa.ctxPin");
-      const pin = item.createEl("button", {
-        cls: `ai-ask-chip-pin${pinned ? " is-active" : ""}`,
-        text: "\u{1F4CC}",
-        attr: {
-          type: "button",
-          "aria-pressed": pinned ? "true" : "false",
-          "aria-label": pinLabel,
-          title: pinLabel,
-        },
-      });
-      pin.addEventListener("click", () => this.togglePin(file));
-      item.createSpan({ text: file.basename });
-      const x = item.createEl("button", {
-        cls: "ai-ask-chip-x",
-        text: "\u2715",
-        attr: {
-          type: "button",
-          "aria-label": tRaw("ai.askQa.ctxRemove"),
-          title: tRaw("ai.askQa.ctxRemove"),
-        },
-      });
-      x.addEventListener("click", () => this.removeFile(file));
-    }
-    const clear = chip.createEl("button", {
-      cls: "ai-ask-chip-x ai-ask-chip-clear",
-      text: "\u2715",
-      attr: {
-        type: "button",
-        "aria-label": tRaw("ai.askQa.ctxClearAll"),
-        title: tRaw("ai.askQa.ctxClearAll"),
-      },
-    });
-    clear.addEventListener("click", () => this.clearContext());
+    // Context notes live in the composer chip row (with the selection chip).
+    this.renderChips();
   }
 
   /** Public send with an explicit message (used by editor context menu). */
   sendText(text: string): void {
     if (this.inputEl) this.inputEl.value = text;
     void this.send();
-  }
-
-  /** Reset the conversation (keeps note context, style and toggles). */
-  private newChat(): void {
-    this.abort?.abort();
-    this.abort = null;
-    this.isRunning = false;
-    this.messages = [];
-    this.lastWebSources = [];
-    this.lastWebOutcome = "off";
-    this.streamBodyEl = null;
-    this.root.removeClass("scanning", "generating");
-    if (this.sendBtn) this.sendBtn.disabled = false;
-    if (this.stopBtn) this.stopBtn.disabled = true;
-    this.setStatus("");
-    this.renderMessages();
-    this.renderTokenCounter();
-    this.persistState();
-    this.inputEl?.focus();
   }
 
   private contextChipText(): string {
@@ -484,15 +640,245 @@ export class AiAskChat {
   prefill(text: string): void {
     if (!this.inputEl) return;
     this.inputEl.value = text;
+    this.autoGrowInput();
     this.inputEl.focus();
   }
 
+  /** Textarea grows with content up to a cap (composer never jumps sideways). */
+  private autoGrowInput(): void {
+    const el = this.inputEl;
+    if (!el) return;
+    el.style.height = "auto";
+    const max = 160;
+    el.style.height = `${Math.min(el.scrollHeight, max)}px`;
+    el.style.overflowY = el.scrollHeight > max ? "auto" : "hidden";
+    if (this.sendBtn && !this.isRunning) {
+      this.sendBtn.disabled = !el.value.trim();
+    }
+  }
+
+  /** Catalog of agent tools the chat can run (read-only menu). */
+  private openToolsMenu(e: MouseEvent): void {
+    const menu = new Menu();
+    menu.addItem((item) => {
+      item.setTitle(tRaw("ai.askQa.toolsMenuTitle")).setDisabled(true);
+    });
+    menu.addSeparator();
+    for (const tool of CHAT_TOOLS) {
+      const short = (tool.description || "").split(/(?<=\.)\s/)[0].slice(0, 90);
+      menu.addItem((item) => {
+        item.setTitle(`🔧 ${tool.name} — ${short}`).setDisabled(true);
+      });
+    }
+    menu.showAtMouseEvent(e);
+  }
+
+  // ── @-mentions: pin a note into chat context from the composer ────────────
+
+  /** `@query` immediately before the caret, if any. */
+  private mentionTokenAtCaret(): { start: number; query: string } | null {
+    const el = this.inputEl;
+    if (!el) return null;
+    const caret = el.selectionStart ?? el.value.length;
+    const before = el.value.slice(0, caret);
+    const m = /(^|[\s(])@([^\s@]{0,60})$/.exec(before);
+    if (!m) return null;
+    return { start: caret - m[2].length - 1, query: m[2] };
+  }
+
+  private onComposerInput(): void {
+    const token = this.mentionTokenAtCaret();
+    if (!token) {
+      this.hideMentionPopup();
+      return;
+    }
+    this.showMentionPopup(token.query);
+  }
+
+  private onComposerKeyDown(e: KeyboardEvent): void {
+    if (this.mentionEl) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        this.mentionIndex = Math.min(this.mentionIndex + 1, this.mentionItems.length - 1);
+        this.renderMentionList();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        this.mentionIndex = Math.max(this.mentionIndex - 1, 0);
+        this.renderMentionList();
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        this.applyMention(this.mentionItems[this.mentionIndex]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        this.hideMentionPopup();
+        return;
+      }
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (this.isRunning) return;
+      void this.send();
+    }
+  }
+
+  private showMentionPopup(query: string): void {
+    this.mentionQuery = query;
+    const files = this.app.vault.getMarkdownFiles();
+    const q = query.trim().toLowerCase();
+    const matches = files
+      .filter((f) => !q || f.basename.toLowerCase().includes(q))
+      .sort((a, b) => {
+        // Prefix matches first, then shorter names.
+        const ap = a.basename.toLowerCase().startsWith(q) ? 0 : 1;
+        const bp = b.basename.toLowerCase().startsWith(q) ? 0 : 1;
+        if (ap !== bp) return ap - bp;
+        return a.basename.length - b.basename.length;
+      })
+      .slice(0, 8);
+    this.mentionItems = matches;
+    this.mentionIndex = 0;
+    if (!this.mentionEl) {
+      const host = this.inputEl?.closest(".ai-ask-composer-shell") ?? this.root;
+      this.mentionEl = host.createDiv({ cls: "ai-ask-mention" });
+    }
+    this.renderMentionList();
+  }
+
+  private renderMentionList(): void {
+    const el = this.mentionEl;
+    if (!el) return;
+    el.empty();
+    if (this.mentionItems.length === 0) {
+      el.createDiv({
+        cls: "ai-ask-mention-item",
+        text: tRaw("ai.askQa.mentionEmpty"),
+      });
+      return;
+    }
+    this.mentionItems.forEach((file, i) => {
+      const item = el.createEl("button", {
+        cls: `ai-ask-mention-item${i === this.mentionIndex ? " is-active" : ""}`,
+        attr: { type: "button" },
+      });
+      item.createSpan({ text: "📄" });
+      item.createSpan({ text: file.basename });
+      item.createSpan({
+        cls: "ai-ask-mention-path",
+        text: file.path.replace(/\.md$/i, ""),
+      });
+      item.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        this.applyMention(file);
+      });
+    });
+  }
+
+  private applyMention(file: TFile | undefined): void {
+    if (!file) return;
+    const el = this.inputEl;
+    if (!el) return;
+    const token = this.mentionTokenAtCaret();
+    const caret = el.selectionStart ?? el.value.length;
+    const insert = `@${file.basename} `;
+    if (token) {
+      el.value = el.value.slice(0, token.start) + insert + el.value.slice(caret);
+      const pos = token.start + insert.length;
+      el.setSelectionRange(pos, pos);
+    } else {
+      el.value = el.value.slice(0, caret) + insert + el.value.slice(caret);
+      const pos = caret + insert.length;
+      el.setSelectionRange(pos, pos);
+    }
+    // Pin the mentioned note into chat context (survives note switches).
+    if (!this.files.some((f) => f.path === file.path)) {
+      this.files = [...this.files, file].slice(0, MAX_FILES);
+    }
+    this.pinnedPaths.add(file.path);
+    this.contextLabel = labelForFiles(this.files);
+    this.contextCache = null;
+    this.renderContextChip();
+    this.renderChips();
+    this.persistState();
+    this.hideMentionPopup();
+    this.autoGrowInput();
+    el.focus();
+  }
+
+  private hideMentionPopup(): void {
+    this.mentionEl?.remove();
+    this.mentionEl = null;
+    this.mentionItems = [];
+  }
+
+  /** One morphing control: Send when idle, Stop while the model runs. */
+  private setSendRunning(running: boolean): void {
+    const btn = this.sendBtn;
+    if (!btn) return;
+    if (running) {
+      btn.disabled = false;
+      btn.textContent = tRaw("ai.askQa.stop");
+      btn.classList.remove("ai-sch-btn-primary");
+      btn.classList.add("ai-ask-send--stop");
+    } else {
+      btn.textContent = tRaw("ai.askQa.send");
+      btn.classList.add("ai-sch-btn-primary");
+      btn.classList.remove("ai-ask-send--stop");
+      btn.disabled = !this.inputEl?.value.trim();
+    }
+  }
+
+  /** Composer chip row: pinned notes + removable editor selection. */
   private renderChips(): void {
     const row = this.chipsRowEl;
     if (!row) return;
     row.empty();
 
-    // Only the selection chip lives here — note context is already in the header
+    for (const file of this.files) {
+      const pinned = this.pinnedPaths.has(file.path);
+      const item = row.createDiv({
+        cls: `ai-ask-chip ai-ask-chip--note${pinned ? " is-pinned" : ""}`,
+      });
+      item.createSpan({ text: pinned ? "📌" : "📄", cls: "ai-ask-chip-icon" });
+      item.createSpan({ text: file.basename, cls: "ai-ask-chip-text" });
+      const pinLabel = pinned ? tRaw("ai.askQa.ctxUnpin") : tRaw("ai.askQa.ctxPin");
+      const pin = item.createEl("button", {
+        cls: `ai-ask-chip-pin${pinned ? " is-active" : ""}`,
+        text: "📌",
+        attr: {
+          type: "button",
+          "aria-pressed": pinned ? "true" : "false",
+          "aria-label": pinLabel,
+          title: pinLabel,
+        },
+      });
+      pin.addEventListener("click", () => this.togglePin(file));
+      const x = item.createEl("button", {
+        cls: "ai-ask-chip-x",
+        text: "✕",
+        attr: {
+          type: "button",
+          "aria-label": tRaw("ai.askQa.ctxRemove"),
+          title: tRaw("ai.askQa.ctxRemove"),
+        },
+      });
+      x.addEventListener("click", () => this.removeFile(file));
+    }
+
+    if (this.files.length > 1) {
+      const clear = row.createEl("button", {
+        cls: "ai-ask-chip-clear-all",
+        text: tRaw("ai.askQa.ctxClearAll"),
+        attr: { type: "button", title: tRaw("ai.askQa.ctxClearAll") },
+      });
+      clear.addEventListener("click", () => this.clearContext());
+    }
+
     if (this.selection) {
       const chip = row.createDiv({ cls: "ai-ask-chip ai-ask-chip--sel" });
       chip.createSpan({ text: "✂️", cls: "ai-ask-chip-icon" });
@@ -508,7 +894,7 @@ export class AiAskChat {
       });
       const x = chip.createEl("button", {
         cls: "ai-ask-chip-x",
-        text: "×",
+        text: "✕",
         attr: { type: "button", "aria-label": tRaw("ai.askQa.selRemove") },
       });
       x.addEventListener("click", () => this.setSelection(null));
@@ -537,33 +923,41 @@ export class AiAskChat {
     empty.createDiv({ cls: "ai-sch-empty-hint", text: tRaw("ai.askQa.stylePickHint") });
   }
 
-  /** Style segmented control with tooltips (compact, lives in the header). */
+  /** Compact style dropdown in the header (open / brainstorm / advisor). */
   private renderStylePicker(): void {
     const row = this.styleRowEl;
     if (!row) return;
     row.empty();
-
-    const tabs = row.createDiv({ cls: "ai-ask-styles-tabs", attr: { role: "tablist" } });
-    const styles: ChatStyle[] = ["open", "brainstorm", "advisor"];
-    for (const id of styles) {
-      const hint = tRaw(STYLE_HINT_KEY[id]);
-      const btn = tabs.createEl("button", {
-        cls: `ai-ask-style-btn${this.chatStyle === id ? " is-active" : ""}`,
-        text: tRaw(STYLE_LABEL_KEY[id]),
-        attr: {
-          type: "button",
-          role: "tab",
-          "aria-selected": this.chatStyle === id ? "true" : "false",
-          title: hint,
-        },
-      });
-      btn.addEventListener("click", () => {
-        if (this.chatStyle === id) return;
-        this.chatStyle = id;
-        persistChatStyle(this.app, id);
-        this.renderStylePicker();
-      });
-    }
+    const btn = row.createEl("button", {
+      cls: "ai-ask-style-menu-btn",
+      attr: {
+        type: "button",
+        title: tRaw("ai.askQa.styleLabel"),
+        "aria-label": tRaw("ai.askQa.styleLabel"),
+      },
+    });
+    btn.createSpan({ text: tRaw(STYLE_LABEL_KEY[this.chatStyle]) });
+    btn.createSpan({ cls: "ai-ask-style-menu-caret", text: "▾" });
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      const menu = new Menu();
+      const styles: ChatStyle[] = ["open", "brainstorm", "advisor"];
+      for (const id of styles) {
+        const active = id === this.chatStyle;
+        menu.addItem((item) => {
+          item
+            .setTitle(`${active ? "● " : ""}${tRaw(STYLE_LABEL_KEY[id])}`)
+            .setDisabled(false)
+            .onClick(() => {
+              if (this.chatStyle === id) return;
+              this.chatStyle = id;
+              persistChatStyle(this.app, id);
+              this.renderStylePicker();
+            });
+        });
+      }
+      menu.showAtMouseEvent(e);
+    });
   }
 
   /** Keep the model name visible even when the model is idle. */
@@ -618,6 +1012,29 @@ export class AiAskChat {
       settings.update((s) => ({ ...s, aiChatThinking: this.thinkingOn }));
       writeChatOption(this.app, { aiChatThinking: this.thinkingOn });
       this.renderBarToggles();
+    });
+  }
+
+  /** Undo control for the last write-tool batch (create/update/delete/notes). */
+  private renderUndoButton(): void {
+    const el = this.undoBtnEl;
+    if (!el) return;
+    el.empty();
+    if (!this.lastToolUndo) {
+      el.addClass("mcp-hidden");
+      return;
+    }
+    el.removeClass("mcp-hidden");
+    const btn = el.createEl("button", {
+      cls: "ai-sch-btn ai-sch-btn-ghost ai-ask-bar-btn",
+      text: tRaw("ai.askQa.toolsUndo"),
+      attr: { type: "button", title: tRaw("ai.askQa.toolsUndoHint") },
+    });
+    btn.addEventListener("click", () => {
+      const undo = this.lastToolUndo;
+      this.lastToolUndo = null;
+      this.renderUndoButton();
+      void undo?.();
     });
   }
 
@@ -786,7 +1203,7 @@ export class AiAskChat {
     }
     el.empty();
     for (const m of this.messages) {
-      this.appendBubble(el, m.role, m.text, false, m.thinking, m.tools, m.usage);
+      this.appendBubble(el, m.role, m.text, false, m.thinking, m.tools, m.usage, m.toolResults);
     }
     el.scrollTop = el.scrollHeight;
   }
@@ -796,6 +1213,7 @@ export class AiAskChat {
     if (!el) return;
     // Model label goes ABOVE the messages field, not inside the bubble
     this.refreshModelCaption();
+    this.liveToolsEl = null;
     const row = el.createDiv({ cls: "ai-ask-msg ai-ask-msg--assistant" });
     const avatar = row.createDiv({ cls: "ai-ask-msg-avatar" });
     avatar.createSpan({ text: "✨" });
@@ -828,6 +1246,7 @@ export class AiAskChat {
     thinking?: string,
     tools?: string[],
     usage?: AiTokenUsage,
+    toolResults?: string[],
   ): void {
     const row = host.createDiv({ cls: `ai-ask-msg ai-ask-msg--${role}` });
     const avatar = row.createDiv({ cls: "ai-ask-msg-avatar" });
@@ -882,10 +1301,16 @@ export class AiAskChat {
 
     // Which tools the model ran for this answer — transparency for tool calls.
     if (role === "assistant" && tools?.length) {
-      col.createDiv({
+      const toolsEl = col.createDiv({
         cls: "ai-ask-msg-tools",
         text: `🔧 ${tRaw("ai.askQa.toolsUsed", { names: tools.join(", ") })}`,
       });
+      if (toolResults?.length) {
+        const list = toolsEl.createEl("ul", { cls: "ai-ask-msg-tools-list" });
+        for (const line of toolResults) {
+          list.createEl("li", { cls: "ai-ask-msg-tools-li", text: line });
+        }
+      }
     }
 
     // Tokens spent on this answer (when the backend reports them).
@@ -1228,12 +1653,15 @@ export class AiAskChat {
     }
 
     this.isRunning = true;
+    this.hideMentionPopup();
     this.messages.push({ role: "user", text: text.slice(0, MAX_MSG_CHARS) });
     this.persistState();
-    if (this.inputEl) this.inputEl.value = "";
+    if (this.inputEl) {
+      this.inputEl.value = "";
+      this.autoGrowInput();
+    }
     this.abort = new AbortController();
-    if (this.sendBtn) this.sendBtn.disabled = true;
-    if (this.stopBtn) this.stopBtn.disabled = false;
+    this.setSendRunning(true);
     this.root.addClass("scanning", "generating");
     this.setStatus("");
     this.renderMessages();
@@ -1259,51 +1687,23 @@ export class AiAskChat {
       blocks.push(text);
       const userContent = blocks.join("\n\n");
 
-      const about = (opts.userAbout || "").trim();
-      const tone = (opts.aiTone || "").trim();
       const toolsOn = opts.aiChatToolsEnabled !== false;
-      const systemParts = [CHAT_STYLE_SYSTEM[this.chatStyle]];
-      // Relative dates ("завтра", "в пятницу") only resolve when the model knows today.
-      const now = new Date();
-      const weekday = now.toLocaleDateString("en-US", { weekday: "long" });
-      const iso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-      systemParts.push(`Today is ${iso} (${weekday}).`);
-      if (about) {
-        systemParts.push(`About the user (use for tone and context): ${about}`);
-      }
-      if (tone) {
-        systemParts.push(`Communication style — follow these rules strictly:\n${tone}`);
-      }
-      const extraPrompt = (opts.aiChatSystemPrompt || "").trim();
-      if (extraPrompt) {
-        systemParts.push(extraPrompt);
-      }
-      if (this.aiLabel && this.aiLabel !== tRaw("ai.askQa.ai")) {
-        systemParts.push(`Your name is ${this.aiLabel}. Address yourself by this name if needed.`);
-      }
-      if (toolsOn) {
-        systemParts.push(
-          "You can call tools to work with the user's task tracker and notes. Use them when they help: list_tasks before scheduling, create_task / update_task when the user asks to add or change something, search_notes / read_note for vault content, create_note / append_note to write notes (create_note takes an optional folder). Confirm ambiguous details with the user first; never invent task ids.",
-        );
-      }
-      // Only talk about web access when the search toggle is on. Local models
-      // otherwise volunteer a canned "I have no internet" refusal.
-      if (this.webSearchOn && webContext) {
-        systemParts.push(
-          "You WERE given current web search results below (fetched just now by the host app). Use them as live context: answer with those facts, cite site titles or domains when useful. Do NOT say that you cannot search the web or lack internet access — the search already happened and the results are in this message. If the snippets do not cover the question, say what is missing and answer from general knowledge.",
-        );
-      } else if (this.webSearchOn && this.lastWebOutcome === "empty") {
-        systemParts.push(
-          "Web search was attempted for this question but returned no usable snippets. Answer from general knowledge and the note context. Do not invent citations. You may mention in one short phrase that live sources were unavailable — then move on and still help.",
-        );
-      }
-      // "skipped" (the planner decided no lookup is needed) — stay silent about
-      // the internet entirely, same as when search is off.
+      const systemPrompt = buildChatSystemPrompt({
+        style: this.chatStyle,
+        about: opts.userAbout,
+        tone: opts.aiTone,
+        extraPrompt: opts.aiChatSystemPrompt,
+        aiLabel: this.aiLabel,
+        defaultAiLabel: tRaw("ai.askQa.ai"),
+        toolsOn,
+        webSearchOn: this.webSearchOn,
+        webOutcome: webContext ? "ok" : this.lastWebOutcome,
+      });
 
       // Prior turns travel as real role messages — flattening them into one user
       // payload lost role semantics and degraded multi-turn answers.
       const chatMessages: AiChatMessage[] = [
-        { role: "system", content: systemParts.join("\n\n") },
+        { role: "system", content: systemPrompt },
         ...this.messages
           .slice(0, -1)
           .filter((m) => m.text.trim())
@@ -1380,80 +1780,49 @@ export class AiAskChat {
       const conn = resolveAiConnection(opts);
       const model = resolveModel("reason", opts);
 
-      // Tool round-trips: model asks → host runs the tool → result goes back.
-      // The last round runs without tools so the model must answer in text.
-      let toolsActive = toolsOn;
-      let toolBatches = 0;
-      let result = "";
-      const usedTools: string[] = [];
-      const usageSum: AiTokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-      for (;;) {
-        const captured: AiToolCall[] = [];
-        const allowTools = toolsActive && toolBatches < MAX_TOOL_ROUNDS;
-        try {
-          result = await streamAiChat(conn, model, chatMessages, {
-            signal: this.abort.signal,
-            temperature,
-            topP,
-            maxTokens,
-            contextSize: opts.ollamaContextSize || undefined,
-            think: this.thinkingOn,
-            onReasoning: onReasoningDelta,
-            onDelta: onAnswerStart,
-            onProgress: (stage) => {
-              // Reasoning shell appears at once so thinking is visible even before
-              // the first reasoning token lands.
-              if (stage === "streaming" && this.thinkingOn) ensureThinkBlock();
-            },
-            tools: allowTools ? CHAT_TOOLS : undefined,
-            onToolCalls: (calls) => {
-              captured.push(...calls);
-            },
-            onUsage: (u) => {
-              usageSum.promptTokens += u.promptTokens;
-              usageSum.completionTokens += u.completionTokens;
-              usageSum.totalTokens += u.totalTokens;
-            },
-          });
-        } catch (e) {
-          // Backends that reject the tools field (HTTP 4xx) get one plain retry.
-          if (
-            allowTools &&
-            !this.abort?.signal.aborted &&
-            /HTTP 4\d\d/.test((e as Error)?.message ?? "")
-          ) {
-            toolsActive = false;
-            continue;
-          }
-          throw e;
-        }
-        if (captured.length === 0 || !allowTools) break;
-        toolBatches += 1;
-        chatMessages.push({ role: "assistant", content: result, tool_calls: captured });
-        for (const call of captured) {
-          this.setStatus(tRaw("ai.askQa.toolRunning", { name: call.name }), "busy");
-          const res = await executeChatTool(this.app, call);
-          usedTools.push(call.name);
-          if (res.notice) new Notice(res.notice);
-          chatMessages.push({
-            role: "tool",
-            content: res.output,
-            tool_call_id: call.id,
-            name: call.name,
-          });
-        }
-      }
+      const agent = await runChatAgent({
+        app: this.app,
+        conn,
+        model,
+        messages: chatMessages,
+        toolsOn,
+        signal: this.abort.signal,
+        temperature,
+        topP,
+        maxTokens,
+        contextSize: opts.ollamaContextSize || undefined,
+        think: this.thinkingOn,
+        onReasoning: onReasoningDelta,
+        onDelta: onAnswerStart,
+        onProgress: (stage) => {
+          if (stage === "streaming" && this.thinkingOn) ensureThinkBlock();
+        },
+        onToolStart: (name) => {
+          this.setStatus(tRaw("ai.askQa.toolRunning", { name }), "busy");
+          this.appendLiveTool(name, "running");
+        },
+        onToolEnd: (name, summary) => {
+          this.updateLiveTool(name, summary);
+        },
+        onToolRunning: (name) => {
+          this.setStatus(tRaw("ai.askQa.toolRunning", { name }), "busy");
+        },
+      });
+
+      this.lastToolUndo = agent.undo ?? null;
+      if (agent.undo) this.renderUndoButton();
 
       this.messages.push({
         role: "assistant",
-        text: result.trim(),
+        text: agent.text.trim(),
         thinking: thinkingText.trim() || undefined,
-        tools: usedTools.length > 0 ? usedTools : undefined,
+        tools: agent.tools.length > 0 ? agent.tools : undefined,
+        toolResults: agent.toolResults.length > 0 ? agent.toolResults : undefined,
         usage:
-          usageSum.totalTokens > 0 ||
-          usageSum.promptTokens > 0 ||
-          usageSum.completionTokens > 0
-            ? usageSum
+          agent.usage.totalTokens > 0 ||
+          agent.usage.promptTokens > 0 ||
+          agent.usage.completionTokens > 0
+            ? agent.usage
             : undefined,
       });
       this.persistState();
@@ -1481,10 +1850,60 @@ export class AiAskChat {
       this.isRunning = false;
       this.abort = null;
       this.root.removeClass("scanning", "generating");
-      if (this.sendBtn) this.sendBtn.disabled = false;
-      if (this.stopBtn) this.stopBtn.disabled = true;
+      this.setSendRunning(false);
       this.inputEl?.focus();
     }
+  }
+
+  /** Live tool-call activity block inside the streaming bubble. */
+  private ensureLiveToolsEl(): HTMLElement | null {
+    const body = this.streamBodyEl;
+    if (!body) return null;
+    if (this.liveToolsEl && body.contains(this.liveToolsEl)) return this.liveToolsEl;
+    this.liveToolsEl = body.createDiv({ cls: "ai-ask-live-tools" });
+    return this.liveToolsEl;
+  }
+
+  private appendLiveTool(name: string, state: "running" | "done"): void {
+    const host = this.ensureLiveToolsEl();
+    if (!host) return;
+    const row = host.createDiv({
+      cls: `ai-ask-live-tool is-${state}`,
+      attr: { "data-tool": name },
+    });
+    row.createSpan({ cls: "ai-ask-live-tool-icon", text: state === "done" ? "✓" : "…" });
+    row.createSpan({ cls: "ai-ask-live-tool-name", text: name });
+    row.createSpan({ cls: "ai-ask-live-tool-status", text: "" });
+    const el = this.messagesEl;
+    if (el) el.scrollTop = el.scrollHeight;
+  }
+
+  private updateLiveTool(name: string, summary: string): void {
+    const host = this.liveToolsEl;
+    if (!host) {
+      this.appendLiveTool(name, "done");
+      return;
+    }
+    const rows = host.querySelectorAll(".ai-ask-live-tool");
+    let row: HTMLElement | null = null;
+    for (const r of Array.from(rows)) {
+      if ((r as HTMLElement).getAttribute("data-tool") === name) {
+        row = r as HTMLElement;
+        break;
+      }
+    }
+    if (row) {
+      row.classList.remove("is-running");
+      row.classList.add("is-done");
+      const icon = row.querySelector(".ai-ask-live-tool-icon");
+      if (icon) icon.textContent = "✓";
+      const status = row.querySelector(".ai-ask-live-tool-status");
+      if (status) status.textContent = summary;
+    } else {
+      this.appendLiveTool(name, "done");
+    }
+    const el = this.messagesEl;
+    if (el) el.scrollTop = el.scrollHeight;
   }
 
   /** Show clickable sources used for the last answer (when web search was on). */

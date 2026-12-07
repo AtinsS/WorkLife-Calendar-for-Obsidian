@@ -24,7 +24,6 @@ import {
 } from "./constants";
 import { settings } from "./ui/stores";
 import { installKeyboardOpenWatcher } from "./ui/keyboardViewport";
-import { registerSelectionExplain } from "./ui/selectionExplain";
 import { app as appStore } from "./stores/appStore";
 import {
   CalendarSettingsTab,
@@ -32,7 +31,6 @@ import {
   applyAccentColor,
   applyGlassBgColor,
   applyPanelShape,
-  applyChatBubbleColors,
   applyAllColors,
   migrateLegacyNotifyCalendarBefore,
 } from "./settings";
@@ -64,7 +62,6 @@ import { NotificationService } from "./services/NotificationService";
 import { checkForPluginUpdate } from "./services/updateCheck";
 import { initGistSync } from "./services/GistSyncService";
 import { LanSyncServer } from "./services/lanSync/server";
-import { readStateFromStores, applyStateToStores } from "./services/lanSync/stateCodec";
 import { refreshAllSubscriptions } from "./services/calendarSubscriptions";
 import { loadCustomEvents, customEventsStore } from "./services/customEvents";
 import AIExtractView from "./views/AIExtractView";
@@ -418,22 +415,6 @@ export default class CalendarPlugin extends Plugin {
     });
 
     this.addCommand({
-      id: "create-workout-plan",
-      name: tRaw("main.commands.createWorkoutPlan"),
-      checkCallback: (checking: boolean) => {
-        if (checking) {
-          // Desktop-only per AI policy (same gate as the file-menu AI actions)
-          return this.options.aiWorkoutEnabled !== false && this.options.ollamaEnabled === true && window.innerWidth > 768;
-        }
-        void import("./workout/WorkoutPlanModal").then(({ WorkoutPlanModal }) => {
-          new WorkoutPlanModal(this.app, {
-            saveOptions: (changes) => this.writeOptions(changes),
-          }).open();
-        });
-      },
-    });
-
-    this.addCommand({
       id: "ai-ask-question",
       name: tRaw("ai.contextMenuAsk"),
       checkCallback: (checking: boolean) => {
@@ -472,9 +453,9 @@ export default class CalendarPlugin extends Plugin {
       });
     });
 
-    // Right-click menu: insert blocks + AI actions on selection
+    // Right-click menu: insert blocks + make-task on selection
     this.registerEvent(
-      this.app.workspace.on("editor-menu", (menu, editor, view) => {
+      this.app.workspace.on("editor-menu", (menu, editor) => {
         menu.addItem((item) => {
           item.setTitle(tRaw("main.contextMenu.insertDashboard"))
             .setIcon("layout-grid")
@@ -494,28 +475,12 @@ export default class CalendarPlugin extends Plugin {
             });
         });
 
-        // AI actions for the selected text — two clear paths: explain in chat, or make a task
+        // Task-add is the only selection AI action; other AI lives in chat tools
         const selection = editor.getSelection().trim();
         if (!selection || !this.options.ollamaEnabled) return;
         if (window.innerWidth <= 768) return;
 
-        const file = view?.file ?? null;
         const selActions: AiMenuAction[] = [];
-        if (this.options.aiChatEnabled !== false) {
-          selActions.push({
-            title: tRaw("ai.askQa.contextMenuExplain"),
-            icon: "lucide-lightbulb",
-            onClick: () => {
-              void import("./services/AIAskModal").then(({ openAiAskForSelection }) =>
-                openAiAskForSelection(this.app, selection, {
-                  prefill: tRaw("ai.askQa.explainPrompt"),
-                  send: true,
-                  file,
-                }),
-              );
-            },
-          });
-        }
         selActions.push({
           title: tRaw("ai.askQa.contextMenuMakeTasks"),
           icon: "check-square",
@@ -536,7 +501,7 @@ export default class CalendarPlugin extends Plugin {
       })
     );
 
-    // Right-click on .md file → AI tools (extract / summary)
+    // Right-click on .md file → AI summary + chat in note context
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, file) => {
         if (!this.options.ollamaEnabled) return;
@@ -569,20 +534,6 @@ export default class CalendarPlugin extends Plugin {
           }
         }
 
-        if (file instanceof TFile && file.extension === "md" && this.options.aiExtractEnabled !== false) {
-          aiActions.push({
-            title: tRaw("ai.contextMenuExtract"),
-            icon: "sparkles",
-            onClick: () => {
-              // Detached window (popout leaf) — the note stays usable
-              void import("./services/AIExtractModal").then(({ openAiExtract }) =>
-                openAiExtract(this.app, file.path),
-              );
-            },
-          });
-        }
-
-        // Live chat in the context of this note / folder
         if (this.options.aiChatEnabled !== false) {
           aiActions.push({
             title: tRaw("ai.contextMenuAsk"),
@@ -599,7 +550,7 @@ export default class CalendarPlugin extends Plugin {
       })
     );
 
-    // Multi-select notes (Shift+click) → AI summary of selection
+    // Multi-select notes (Shift+click) → AI summary + chat
     this.registerEvent(
       // Obsidian files-menu: multi-select in file explorer
       (this.app.workspace as unknown as {
@@ -640,9 +591,6 @@ export default class CalendarPlugin extends Plugin {
       })
     );
 
-    // Selection chip in Reading view → Explain with AI (editor-menu never fires there)
-    registerSelectionExplain(this);
-
     await this.loadOptions();
 
     // Apply accent color from settings
@@ -653,7 +601,6 @@ export default class CalendarPlugin extends Plugin {
       applyGlassBgColor(this.options.glassBgColor, this.options.glassOpacity);
     }
     applyPanelShape(this.options);
-    applyChatBubbleColors(this.options.chatUserBg, this.options.chatBotBg);
     applyAllColors(this.options);
 
     // Migrate legacy calendar-data.json to per-module files (one-time, idempotent)
