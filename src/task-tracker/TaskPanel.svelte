@@ -58,13 +58,17 @@
   let sortMode: "time" | "priority" = "time";
 
   $: currentDate = $selectedDate;
-  $: allTasksForDate = currentDate
-    ? $tasks.filter((t) => t.dateUID === currentDate)
-    : $tasks;
+  $: inboxMode = $activeTab === "inbox";
+  $: allTasksForDate = inboxMode
+    ? $tasks.filter((t) => !t.dateUID || !/(\d{4}-\d{2}-\d{2})/.test(t.dateUID))
+    : currentDate
+      ? $tasks.filter((t) => t.dateUID === currentDate)
+      : $tasks;
 
   // Day navigation
   function prevDay() {
     if (!currentDate) return;
+    if ($activeTab === "inbox") activeTab.set("all");
     const match = currentDate.match(/^day-(\d{4}-\d{2}-\d{2})/);
     if (!match) return;
     const m = moment(match[1]).subtract(1, "day");
@@ -72,14 +76,23 @@
   }
   function nextDay() {
     if (!currentDate) return;
+    if ($activeTab === "inbox") activeTab.set("all");
     const match = currentDate.match(/^day-(\d{4}-\d{2}-\d{2})/);
     if (!match) return;
     const m = moment(match[1]).add(1, "day");
     selectedDate.set(getDateUID(m, "day"));
   }
   function goToday() {
+    if ($activeTab === "inbox") activeTab.set("all");
     selectedDate.set(getDateUID(moment(), "day"));
   }
+
+  function showAllTasks() {
+    if ($activeTab === "inbox") activeTab.set("all");
+    if (currentDate) selectedDate.set(null);
+    else goToday();
+  }
+
   /** Enter/Space on date label — ignore when typing in form fields (Space must insert). */
   function onDateKeydown(e: KeyboardEvent) {
     const tgt = e.target as HTMLElement;
@@ -90,6 +103,10 @@
   $: filteredTasks = allTasksForDate.filter((t) => {
     if ($taskFilter.projectId && t.projectId !== $taskFilter.projectId) return false;
     if (searchQuery && !t.title.toLowerCase().includes(searchQuery.toLowerCase())) return false;
+    if (inboxMode) {
+      // Inbox is a work queue — show every status until the task is dated.
+      return t.status !== "done" && t.status !== "failed";
+    }
     if ($activeTab === "all") {
       // «Все» — все статусы: и выполненные, и невыполненные
       return true;
@@ -328,6 +345,8 @@
       new QuickAddModal(appInstance, m.isValid() ? m : moment(), () => {
         /* list is store-driven */
       }, {
+        // From Inbox the task is born undated — schedule it later.
+        undated: $activeTab === "inbox",
         onTaskCreated: () => {
           /* list is store-driven */
         },
@@ -499,9 +518,11 @@
   <!-- ═══════ MOBILE HEADER ═══════ -->
   {#if isMobile}
     <div class="task-tracker-mob-header">
-      <button class="task-tracker-btn all-tasks-btn" class:active={!currentDate}
-        on:click|stopPropagation={() => { currentDate ? selectedDate.set(null) : goToday(); }}
+      {#if !inboxMode}
+      <button class="task-tracker-btn all-tasks-btn" class:active={!currentDate && $activeTab !== "inbox"}
+        on:click|stopPropagation={showAllTasks}
         title={currentDate ? $t("tasks.panel.allTasks") : $t("tasks.panel.today")}>📋</button>
+      {/if}
       <div class="task-tracker-mob-project-picker">
         <button class="task-tracker-mob-project-btn" on:click|stopPropagation={() => showProjectPicker = !showProjectPicker}>
           {#if $taskFilter.projectId}
@@ -532,11 +553,13 @@
       </div>
       <button class="task-tracker-btn icon-btn" class:active={showSearch}
         on:click|stopPropagation={toggleSearch} title={$t("tasks.panel.search")}>🔍</button>
+      {#if !inboxMode}
       <button class="task-tracker-btn sort-btn" class:active={sortMode === "priority"}
         on:click|stopPropagation={toggleSortMode}
         title={sortMode === "time" ? $t("tasks.panel.sortByTime") : $t("tasks.panel.sortByPriority")}>
         {sortMode === "time" ? "🕐" : "🔺"}
       </button>
+      {/if}
       <button class="task-tracker-btn add-btn" on:click|stopPropagation={openCreateTask}>+</button>
       <div class="task-tracker-menu-wrapper">
         <button class="task-tracker-btn" on:click|stopPropagation={toggleMenu} title={$t("tasks.panel.more")}>⋮</button>
@@ -577,6 +600,7 @@
     </div>
     <div class="task-tracker-mob-filters">
       <button class="mob-filter-btn" class:active={$activeTab === "all"} on:click={() => activeTab.set("all")}>{$t("tasks.tabs.all")}</button>
+      <button class="mob-filter-btn" class:active={$activeTab === "inbox"} on:click={() => activeTab.set("inbox")}>{$t("tasks.kanban.inbox")}</button>
       <button class="mob-filter-btn" class:active={$activeTab === "todo"} on:click={() => activeTab.set("todo")}>{$t("tasks.tabs.todo")}</button>
       <button class="mob-filter-btn" class:active={$activeTab === "progress"} on:click={() => activeTab.set("progress")}>{$t("tasks.tabs.progress")}</button>
       <button class="mob-filter-btn" class:active={$activeTab === "paused"} on:click={() => activeTab.set("paused")}>{$t("tasks.tabs.paused")}</button>
@@ -584,7 +608,9 @@
       <button class="mob-filter-btn" class:active={$activeTab === "failed"} on:click={() => activeTab.set("failed")}>{$t("tasks.tabs.failed")}</button>
     </div>
     <div class="task-tracker-mob-date">
-      {#if currentDate}
+      {#if inboxMode}
+        <span class="task-tracker-date-all">📥 {$t("tasks.kanban.inbox")}</span>
+      {:else if currentDate}
         <button class="date-nav-btn" on:click={prevDay}>‹</button>
         <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
         <span class="task-tracker-date" role="button" tabindex="0" on:click={goToday} on:keydown={onDateKeydown}>{formatDate(currentDate)}</span>
@@ -600,7 +626,9 @@
     <div class="task-tracker-header">
       <div class="task-tracker-header-left">
         <span class="task-tracker-title">{$t("tasks.panel.title")}</span>
-        {#if currentDate}
+        {#if inboxMode}
+          <span class="task-tracker-date-all">📥 {$t("tasks.kanban.inbox")}</span>
+        {:else if currentDate}
           <div class="task-tracker-date-nav">
             <button class="date-nav-btn" on:click={prevDay} title={$t("tasks.panel.prevDay")}>‹</button>
             <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
@@ -620,8 +648,9 @@
             </div>
           </div>
         {/if}
-        <button class="task-tracker-btn all-tasks-btn" class:active={!currentDate}
-          on:click|stopPropagation={() => { currentDate ? selectedDate.set(null) : goToday(); }}
+        {#if !inboxMode}
+        <button class="task-tracker-btn all-tasks-btn" class:active={!currentDate && $activeTab !== "inbox"}
+          on:click|stopPropagation={showAllTasks}
           title={currentDate ? $t("tasks.panel.allTasks") : $t("tasks.panel.today")}>
           <span class="btn-glyph">📋</span>
           <span class="btn-label">{$t("tasks.panel.allTasks")}</span>
@@ -633,6 +662,7 @@
           <span class="btn-glyph">{sortMode === "time" ? "🕐" : "🔺"}</span>
           <span class="btn-label">{sortMode === "time" ? $t("tasks.panel.sortByTime") : $t("tasks.panel.sortByPriority")}</span>
         </button>
+        {/if}
         <button class="task-tracker-btn icon-btn" class:active={showSearch} on:click|stopPropagation={toggleSearch} title={$t("tasks.panel.search")}>
           <span class="btn-glyph">🔍</span>
           <span class="btn-label">{$t("tasks.panel.search")}</span>
@@ -716,10 +746,10 @@
     <div class="task-tracker-list">
       {#if filteredTasks.length === 0}
         <div class="task-tracker-empty">
-          {#if !hasTasksForView}
-            <div class="empty-illustration">✅</div>
-            <div class="empty-title">{$t("tasks.panel.empty")}</div>
-            <div class="empty-subtitle">{$t("tasks.panel.emptyHint")}</div>
+          {#if !hasTasksForView || inboxMode}
+            <div class="empty-illustration">{inboxMode ? "📥" : "✅"}</div>
+            <div class="empty-title">{inboxMode ? $t("tasks.kanban.inbox") : $t("tasks.panel.empty")}</div>
+            <div class="empty-subtitle">{inboxMode ? $t("tasks.panel.emptyInboxHint") : $t("tasks.panel.emptyHint")}</div>
             <button class="empty-cta" on:click={openCreateTask}>+ {$t("tasks.modal.newTask")}</button>
           {:else}
             <div class="empty-illustration">🌿</div>

@@ -7274,6 +7274,49 @@ body > .task-actions-menu {
   background: rgba(255, 255, 255, 0.08);
 }
 
+.inbox-btn {
+  position: relative;
+  font-size: 14px;
+  padding: 4px 8px;
+  gap: 4px;
+}
+
+.inbox-btn.active {
+  background: var(--mcp-accent-dim);
+  color: var(--mcp-accent);
+}
+
+.inbox-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.inbox-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  margin-left: 2px;
+  border-radius: 8px;
+  background: var(--interactive-accent, var(--mcp-accent));
+  color: var(--text-on-accent, #fff);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.task-view-sidebar-inbox {
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--background-modifier-border, rgba(255, 255, 255, 0.06));
+  padding-bottom: 6px;
+}
+
+.task-view-sidebar-inbox.active {
+  background: var(--mcp-accent-dim);
+  color: var(--mcp-accent);
+}
+
 /* ============================================
    TOUCH DEVICES вЂ” always show action buttons
    ============================================ */
@@ -11235,11 +11278,93 @@ textarea.qa2-textarea.qa2-textarea {
   display: flex;
   align-items: center;
   justify-content: center;
+  position: relative;
   padding: 8px 12px;
   border-bottom: 1px solid var(--mcp-glass-border);
   background: var(--mcp-glass-bg);
   flex-shrink: 0;
   z-index: 5;
+}
+
+.view-switch-corner {
+  position: absolute;
+  top: 50%;
+  right: 12px;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  z-index: 6;
+}
+
+.view-switch-header--solo {
+  justify-content: flex-end;
+  min-height: 40px;
+}
+
+.view-switch-header--solo .view-switch-corner {
+  position: static;
+  transform: none;
+}
+
+.view-switch-inbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--mcp-glass-border, rgba(255, 255, 255, 0.08));
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--mcp-text-muted);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+  white-space: nowrap;
+}
+
+.view-switch-inbox:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--mcp-text);
+}
+
+.view-switch-inbox.active {
+  background: color-mix(in srgb, var(--mcp-accent, #7c5cfc) 22%, transparent);
+  border-color: color-mix(in srgb, var(--mcp-accent, #7c5cfc) 45%, transparent);
+  color: var(--mcp-text);
+}
+
+.view-switch-inbox-icon {
+  font-size: 14px;
+  line-height: 1;
+}
+
+.view-switch-inbox-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--interactive-accent, var(--mcp-accent));
+  color: var(--text-on-accent, #fff);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+@media (max-width: 768px) {
+  .view-switch-inbox {
+    padding: 6px 10px;
+  }
+
+  .view-switch-inbox-label {
+    display: none;
+  }
+
+  .view-switch-corner {
+    right: 8px;
+  }
 }
 
 .view-switch-track {
@@ -11493,6 +11618,61 @@ textarea.qa2-textarea.qa2-textarea {
   height: 0;
   opacity: 0;
   pointer-events: none;
+}
+
+.kanban-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 140px;
+  min-width: 120px;
+  max-width: 260px;
+}
+
+.kanban-search-input {
+  width: 100%;
+  padding: 5px 26px 5px 10px;
+  border: 1px solid var(--background-modifier-border, rgba(255,255,255,0.08));
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.kanban-search-input::placeholder {
+  color: var(--text-faint, var(--text-muted));
+}
+
+.kanban-search-input:focus {
+  border-color: var(--interactive-accent);
+  background: var(--background-primary, rgba(255,255,255,0.03));
+}
+
+.kanban-search-clear {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.kanban-search-clear:hover {
+  background: var(--background-modifier-hover, rgba(255,255,255,0.08));
+  color: var(--text-normal);
 }
 
 .kanban-project-picker {
@@ -12561,6 +12741,17 @@ html.wl-keyboard-open .wf-dialog-container.kbm-board-modal {
     min-height: 36px;
     padding: 7px 12px;
     font-size: 12px;
+  }
+
+  .kanban-search {
+    flex: 1 1 100%;
+    max-width: none;
+    min-width: 0;
+    order: 10;
+  }
+
+  .kanban-search-input {
+    min-height: 36px;
   }
 
   .kanban-column-header {

@@ -70,7 +70,16 @@
   type FilterMode = "all" | "date";
   let filterMode: FilterMode = "all";
   let filterDateStr = momentFn().format("YYYY-MM-DD");
+  /** Text search across card title / description (not persisted). */
+  let searchQuery = "";
+  let searchInputRef: HTMLInputElement | null = null;
 
+  $: searchQ = searchQuery.trim().toLowerCase();
+
+  function clearSearch(): void {
+    searchQuery = "";
+    searchInputRef?.focus();
+  }
 
   function setFilter(mode: FilterMode) {
     filterMode = mode;
@@ -169,6 +178,10 @@
   function matchesFilters(t: ITask): boolean {
     // Board ⇄ project binding: project boards only show their project's tasks
     if (activeBoardProjectId && t.projectId !== activeBoardProjectId) return false;
+    if (searchQ) {
+      const hay = `${t.title}\n${t.description ?? ""}`.toLowerCase();
+      if (!hay.includes(searchQ)) return false;
+    }
     if (filterMode === "all") return true;
     return t.dateUID === filterDateUID;
   }
@@ -400,6 +413,19 @@
   <input type="date" bind:this={dateInputRef} class="kanban-date-hidden" value={filterDateStr}
     on:change={(e) => { filterDateStr = e.currentTarget.value; filterMode = "date"; persistFilters(); }}
   />
+  <div class="kanban-search">
+    <input
+      type="search"
+      class="kanban-search-input"
+      bind:this={searchInputRef}
+      bind:value={searchQuery}
+      placeholder={$t("kanban.searchPlaceholder")}
+      aria-label={$t("kanban.searchPlaceholder")}
+    />
+    {#if searchQuery}
+      <button class="kanban-search-clear" on:click={clearSearch} title={$t("kanban.searchClear")} aria-label={$t("kanban.searchClear")}>×</button>
+    {/if}
+  </div>
   <div class="kanban-project-picker kanban-board-picker">
     <button class="kanban-filter-btn kanban-project-btn" on:click|stopPropagation={toggleBoardPicker}>
       <span>{activeBoard?.icon || "🗂"}</span>

@@ -9,6 +9,9 @@ export interface RecurrenceConfig {
 
 export type TaskStatus = "todo" | "progress" | "done" | "paused" | "failed" | "all";
 
+/** Status tabs plus the undated «Inbox» section. */
+export type TaskTab = TaskStatus | "inbox";
+
 /** Special task kinds with dedicated AI actions / streaks. */
 export type TaskKind = "default" | "workout";
 

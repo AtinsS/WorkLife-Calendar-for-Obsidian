@@ -8,6 +8,8 @@
   $: counts = (() => {
     const result = { all: 0, todo: 0, progress: 0, paused: 0, done: 0, failed: 0 };
     for (const task of $tasks) {
+      // Undated tasks live in the Inbox corner mode — not in day status tabs.
+      if (!task.dateUID || !/(\d{4}-\d{2}-\d{2})/.test(task.dateUID)) continue;
       if (currentDate && task.dateUID !== currentDate) continue;
       if (task.status === "done") {
         result.done++;

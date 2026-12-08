@@ -1,6 +1,7 @@
 import { get } from "svelte/store";
 import { executeChatTool, CHAT_TOOLS } from "../aiChatTools";
-import { tasks, projects } from "../../task-tracker/stores";
+import { tasks, projects, checklists, timeLogs, kanbanBoards } from "../../task-tracker/stores";
+import { customEventsStore } from "../customEvents";
 import type { ITask } from "../../task-tracker/types";
 
 // create/list/update tools never touch the vault — a stub app is enough.
@@ -34,12 +35,32 @@ describe("CHAT_TOOLS", () => {
         "delete_task",
         "list_projects",
         "get_day_load",
+        "search_kanban",
         "create_workout_plan",
         "extract_tasks",
         "generate_subtasks",
         "summarize_notes",
         "search_notes",
         "read_note",
+        "create_note",
+        "append_note",
+        "edit_note",
+        "set_frontmatter",
+        "delete_note",
+        "rename_move_note",
+        "list_folder",
+        "list_tags",
+        "get_active_note",
+        "open_note",
+        "daily_note",
+        "get_outline",
+        "get_links",
+        "search_content",
+        "vault_stats",
+        "complete_task",
+        "manage_checklist",
+        "manage_events",
+        "log_time",
       ]),
     );
     for (const t of CHAT_TOOLS) {
@@ -168,6 +189,78 @@ describe("executeChatTool / update_task", () => {
     });
     const t = get(tasks).find((x) => x.id === "t1");
     expect(t?.dateUID).toBe("day-2026-07-20");
+  });
+
+  it("clears the date when the model sends none / empty / null", async () => {
+    const none = await executeChatTool(app, {
+      id: "1",
+      name: "update_task",
+      args: { taskId: "t1", date: "none" },
+    });
+    expect(none.output).not.toMatch(/error/i);
+    expect(get(tasks).find((x) => x.id === "t1")?.dateUID).toBe("");
+
+    await executeChatTool(app, {
+      id: "2",
+      name: "update_task",
+      args: { taskId: "t1", date: "2026-07-15" },
+    });
+    await executeChatTool(app, {
+      id: "3",
+      name: "update_task",
+      args: { taskId: "t1", date: "" },
+    });
+    expect(get(tasks).find((x) => x.id === "t1")?.dateUID).toBe("");
+
+    await executeChatTool(app, {
+      id: "4",
+      name: "update_task",
+      args: { taskId: "t1", date: "2026-07-15" },
+    });
+    await executeChatTool(app, {
+      id: "5",
+      name: "update_task",
+      args: { taskId: "t1", date: null },
+    });
+    expect(get(tasks).find((x) => x.id === "t1")?.dateUID).toBe("");
+  });
+
+  it("clears time and estimate alongside date", async () => {
+    await executeChatTool(app, {
+      id: "1",
+      name: "update_task",
+      args: {
+        taskId: "t1",
+        date: "2026-07-15",
+        scheduledTime: "10:00",
+        endTime: "11:00",
+        estimatedMinutes: 60,
+      },
+    });
+    const filled = get(tasks).find((x) => x.id === "t1");
+    expect(filled?.dateUID).toBe("day-2026-07-15");
+    expect(filled?.scheduledTime).toBe("10:00");
+
+    await executeChatTool(app, {
+      id: "2",
+      name: "update_task",
+      args: { taskId: "t1", date: "none", scheduledTime: "none", endTime: "none", estimatedMinutes: "none" },
+    });
+    const cleared = get(tasks).find((x) => x.id === "t1");
+    expect(cleared?.dateUID).toBe("");
+    expect(cleared?.scheduledTime).toBeUndefined();
+    expect(cleared?.endTime).toBeUndefined();
+    expect(cleared?.estimatedTime).toBeUndefined();
+  });
+
+  it("rejects invalid dates instead of silently ignoring them", async () => {
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "update_task",
+      args: { taskId: "t1", date: "not-a-date" },
+    });
+    expect(res.output).toMatch(/invalid date/i);
+    expect(get(tasks).find((x) => x.id === "t1")?.dateUID).toBe("day-2026-07-10");
   });
 
   it("reports unknown tasks without touching the store", async () => {
@@ -310,6 +403,7 @@ describe("executeChatTool / smoke", () => {
       delete_task: { taskId: "Smoke task" },
       list_projects: {},
       get_day_load: { dateFrom: "2026-07-10" },
+      search_kanban: { query: "smoke" },
       create_workout_plan: { goal: "health" },
       extract_tasks: { path: "x" },
       generate_subtasks: { taskId: "Smoke task" },
@@ -318,6 +412,23 @@ describe("executeChatTool / smoke", () => {
       read_note: { path: "x" },
       create_note: { title: "Smoke note", folder: "Smoke" },
       append_note: { path: "x", content: "more text" },
+      edit_note: { path: "x", content: "new body", mode: "replace" },
+      set_frontmatter: { path: "x", set: { status: "open" } },
+      delete_note: { path: "x", confirm: true },
+      rename_move_note: { path: "x", newPath: "y.md" },
+      list_folder: {},
+      list_tags: {},
+      get_active_note: {},
+      open_note: { path: "x" },
+      daily_note: { date: "2026-07-10", action: "resolve" },
+      get_outline: { path: "x" },
+      get_links: { path: "x" },
+      search_content: { query: "x" },
+      vault_stats: {},
+      complete_task: { taskId: "Smoke task" },
+      manage_checklist: { taskId: "Smoke task", action: "list" },
+      manage_events: { action: "list" },
+      log_time: { action: "list" },
     };
     for (const tool of CHAT_TOOLS) {
       const res = await executeChatTool(appStub, {
@@ -592,5 +703,780 @@ describe("executeChatTool / create_workout_plan questionnaire", () => {
     for (const field of ["goal", "level", "location", "daysOfWeek", "sessionMinutes"]) {
       expect(res.output).toContain(field);
     }
+  });
+});
+
+describe("executeChatTool / vault tools", () => {
+  function makeVaultApp(initial: Record<string, string> = {}) {
+    const files = new Map<string, string>(Object.entries(initial));
+    const folders = new Set<string>();
+    for (const path of files.keys()) {
+      const parts = path.split("/").slice(0, -1);
+      for (let i = 1; i <= parts.length; i++) folders.add(parts.slice(0, i).join("/"));
+    }
+    const app = {
+      vault: {
+        getMarkdownFiles: () =>
+          [...files.keys()].map((path) => ({
+            path,
+            basename: path.replace(/\.md$/, "").split("/").pop() ?? path,
+            extension: "md",
+            stat: { mtime: 1 },
+          })),
+        getAbstractFileByPath: (p: string) =>
+          files.has(p) ? { path: p } : folders.has(p) ? { path: p } : null,
+        createFolder: (p: string) => {
+          folders.add(p);
+          return Promise.resolve({ path: p });
+        },
+        create: (p: string, content: string) => {
+          if (files.has(p)) return Promise.reject(new Error("File already exists"));
+          files.set(p, content);
+          return Promise.resolve({ path: p });
+        },
+        cachedRead: (f: { path: string }) => Promise.resolve(files.get(f.path) ?? ""),
+        read: (f: { path: string }) => Promise.resolve(files.get(f.path) ?? ""),
+        modify: (f: { path: string }, content: string) => {
+          files.set(f.path, content);
+          return Promise.resolve();
+        },
+      },
+      fileManager: {
+        trashFile: (f: { path: string }) => {
+          files.delete(f.path);
+          return Promise.resolve();
+        },
+        renameFile: (f: { path: string }, newPath: string) => {
+          const content = files.get(f.path) ?? "";
+          files.delete(f.path);
+          files.set(newPath, content);
+          return Promise.resolve();
+        },
+      },
+    };
+    return { app: app as never, files };
+  }
+
+  it("edit_note replaces the body and keeps frontmatter", async () => {
+    const { app, files } = makeVaultApp({
+      "Note.md": "---\ntitle: Keep\n---\n# Old\nbody\n",
+    });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "edit_note",
+      args: { path: "Note", content: "# New\nfresh", mode: "replace" },
+    });
+    expect(res.output).toContain("Edited note");
+    const out = files.get("Note.md")!;
+    expect(out).toContain("title: Keep");
+    expect(out).toContain("# New");
+    expect(out).not.toContain("# Old");
+  });
+
+  it("edit_note mode=section swaps only the matching heading block", async () => {
+    const { app, files } = makeVaultApp({
+      "Plan.md": "# Title\nintro\n## Phase 1\nold plan\n## Phase 2\nkeep me\n",
+    });
+    await executeChatTool(app, {
+      id: "1",
+      name: "edit_note",
+      args: {
+        path: "Plan",
+        mode: "section",
+        heading: "Phase 1",
+        content: "new plan line",
+      },
+    });
+    const out = files.get("Plan.md")!;
+    expect(out).toContain("## Phase 1");
+    expect(out).toContain("new plan line");
+    expect(out).not.toContain("old plan");
+    expect(out).toContain("keep me");
+    expect(out).toContain("intro");
+  });
+
+  it("edit_note reports a missing heading", async () => {
+    const { app } = makeVaultApp({ "Plan.md": "# A\n" });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "edit_note",
+      args: { path: "Plan", mode: "section", heading: "Nope", content: "x" },
+    });
+    expect(res.output).toMatch(/heading/i);
+  });
+
+  it("set_frontmatter updates and removes keys", async () => {
+    const { app, files } = makeVaultApp({
+      "Meta.md": "---\nstatus: draft\ntags:\n  - a\n---\nbody\n",
+    });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "set_frontmatter",
+      args: { path: "Meta", set: { status: "done", rating: 5 }, remove: ["tags"] },
+    });
+    expect(res.output).toContain("Updated frontmatter");
+    const out = files.get("Meta.md")!;
+    expect(out).toContain("status: done");
+    expect(out).toContain("rating: 5");
+    expect(out).not.toContain("tags:");
+    expect(out).toContain("body");
+  });
+
+  it("set_frontmatter without set/remove lists current keys", async () => {
+    const { app } = makeVaultApp({
+      "Meta.md": "---\nstatus: draft\n---\nbody\n",
+    });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "set_frontmatter",
+      args: { path: "Meta" },
+    });
+    expect(res.output).toContain("status");
+  });
+
+  it("delete_note requires confirm and can undo", async () => {
+    const { app, files } = makeVaultApp({ "Gone.md": "secret" });
+    const refused = await executeChatTool(app, {
+      id: "1",
+      name: "delete_note",
+      args: { path: "Gone" },
+    });
+    expect(refused.output).toMatch(/confirm/i);
+    expect(files.has("Gone.md")).toBe(true);
+
+    const ok = await executeChatTool(app, {
+      id: "2",
+      name: "delete_note",
+      args: { path: "Gone", confirm: true },
+    });
+    expect(files.has("Gone.md")).toBe(false);
+    await ok.undo?.();
+    expect(files.get("Gone.md")).toBe("secret");
+  });
+
+  it("rename_move_note moves the file and undoes", async () => {
+    const { app, files } = makeVaultApp({ "Old.md": "hello" });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "rename_move_note",
+      args: { path: "Old", newPath: "Archive/Neu" },
+    });
+    expect(files.get("Archive/Neu.md")).toBe("hello");
+    expect(files.has("Old.md")).toBe(false);
+    await res.undo?.();
+    expect(files.get("Old.md")).toBe("hello");
+    expect(files.has("Archive/Neu.md")).toBe(false);
+  });
+
+  it("list_folder renders a nested tree", async () => {
+    const { app } = makeVaultApp({
+      "Work/Meetings/2026.md": "x",
+      "Work/Roadmap.md": "x",
+      "Home.md": "x",
+    });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "list_folder",
+      args: { folder: "Work", depth: 3 },
+    });
+    expect(res.output).toContain("Work");
+    expect(res.output).toContain("Meetings/");
+    expect(res.output).toContain("2026.md");
+    expect(res.output).toContain("Roadmap.md");
+    expect(res.output).not.toContain("Home.md");
+  });
+
+  it("list_tags counts frontmatter and inline tags", async () => {
+    const { app } = makeVaultApp({
+      "A.md": "---\ntags:\n  - project\n  - work\n---\nSee #work and #inbox\n",
+      "B.md": "just #project\n",
+    });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "list_tags",
+      args: {},
+    });
+    expect(res.output).toContain("#project (2)");
+    expect(res.output).toContain("#work (2)");
+    expect(res.output).toContain("#inbox (1)");
+  });
+});
+
+describe("executeChatTool / workspace & daily note", () => {
+  function makeWorkspaceApp(initial: Record<string, string> = {}, activePath?: string) {
+    const files = new Map<string, string>(Object.entries(initial));
+    const opened: string[] = [];
+    let activeFile: { path: string; basename: string; extension: string } | null = activePath
+      ? {
+          path: activePath,
+          basename: activePath.replace(/\.md$/, "").split("/").pop() ?? activePath,
+          extension: "md",
+        }
+      : null;
+    const folders = new Set<string>();
+    for (const path of files.keys()) {
+      const parts = path.split("/").slice(0, -1);
+      for (let i = 1; i <= parts.length; i++) folders.add(parts.slice(0, i).join("/"));
+    }
+    const app = {
+      vault: {
+        getMarkdownFiles: () =>
+          [...files.keys()].map((path) => ({
+            path,
+            basename: path.replace(/\.md$/, "").split("/").pop() ?? path,
+            extension: "md",
+            stat: { mtime: 1 },
+          })),
+        getAbstractFileByPath: (p: string) =>
+          files.has(p) ? { path: p, basename: p.replace(/\.md$/, ""), extension: "md" } : folders.has(p) ? { path: p } : null,
+        createFolder: (p: string) => {
+          folders.add(p);
+          return Promise.resolve({ path: p });
+        },
+        create: (p: string, content: string) => {
+          if (files.has(p)) return Promise.reject(new Error("exists"));
+          files.set(p, content);
+          return Promise.resolve({ path: p, basename: p.replace(/\.md$/, ""), extension: "md" });
+        },
+        cachedRead: (f: { path: string }) => Promise.resolve(files.get(f.path) ?? ""),
+        read: (f: { path: string }) => Promise.resolve(files.get(f.path) ?? ""),
+        modify: (f: { path: string }, content: string) => {
+          files.set(f.path, content);
+          return Promise.resolve();
+        },
+      },
+      fileManager: {
+        trashFile: (f: { path: string }) => {
+          files.delete(f.path);
+          return Promise.resolve();
+        },
+        renameFile: (f: { path: string }, newPath: string) => {
+          const content = files.get(f.path) ?? "";
+          files.delete(f.path);
+          files.set(newPath, content);
+          return Promise.resolve();
+        },
+      },
+      workspace: {
+        getActiveViewOfType: () => (activeFile ? { file: activeFile } : null),
+        getActiveFile: () => activeFile,
+        getLeaf: () => ({
+          openFile: (f: { path: string }) => {
+            opened.push(f.path);
+            activeFile = {
+              path: f.path,
+              basename: f.path.replace(/\.md$/, "").split("/").pop() ?? f.path,
+              extension: "md",
+            };
+            return Promise.resolve();
+          },
+        }),
+      },
+    };
+    return { app: app as never, files, opened, setActive: (p: string | null) => {
+      activeFile = p
+        ? { path: p, basename: p.replace(/\.md$/, "").split("/").pop() ?? p, extension: "md" }
+        : null;
+    } };
+  }
+
+  it("get_active_note reports the focused markdown file", async () => {
+    const { app } = makeWorkspaceApp({ "Focus.md": "hello world" }, "Focus.md");
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "get_active_note",
+      args: { previewChars: 20 },
+    });
+    expect(res.output).toContain("Focus.md");
+    expect(res.output).toContain("hello");
+  });
+
+  it("get_active_note says when nothing is focused", async () => {
+    const { app } = makeWorkspaceApp({}, undefined);
+    const res = await executeChatTool(app, { id: "1", name: "get_active_note", args: {} });
+    expect(res.output).toMatch(/no active/i);
+  });
+
+  it("open_note opens the file in the workspace", async () => {
+    const { app, opened } = makeWorkspaceApp({ "Show.md": "x" });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "open_note",
+      args: { path: "Show" },
+    });
+    expect(opened).toContain("Show.md");
+    expect(res.notice).toContain("Show.md");
+  });
+
+  it("daily_note resolve reports missing daily note", async () => {
+    const { app } = makeWorkspaceApp({});
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "daily_note",
+      args: { date: "2026-07-10", action: "resolve" },
+    });
+    expect(res.output).toContain("2026-07-10");
+    expect(res.output).toMatch(/no daily note/i);
+  });
+
+  it("daily_note create then append with undo", async () => {
+    const { app, files } = makeWorkspaceApp({});
+    const created = await executeChatTool(app, {
+      id: "1",
+      name: "daily_note",
+      args: { date: "2026-07-10", action: "create" },
+    });
+    expect(created.output).toMatch(/created daily note/i);
+    const path = [...files.keys()][0];
+    expect(path).toContain("2026-07-10");
+
+    const appended = await executeChatTool(app, {
+      id: "2",
+      name: "daily_note",
+      args: { date: "2026-07-10", action: "append", content: "- standup notes" },
+    });
+    expect(files.get(path)).toContain("- standup notes");
+    await appended.undo?.();
+    expect(files.get(path)).not.toContain("- standup notes");
+  });
+
+  it("daily_note open uses the workspace leaf", async () => {
+    const { app, files, opened } = makeWorkspaceApp({ "2026-07-10.md": "# day\n" });
+    files.set("2026-07-10.md", "# day\n");
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "daily_note",
+      args: { date: "2026-07-10", action: "open" },
+    });
+    expect(opened.length).toBeGreaterThan(0);
+    expect(res.output).toMatch(/opened daily note/i);
+  });
+});
+
+describe("executeChatTool / search & structure", () => {
+  function makeVaultApp(initial: Record<string, string> = {}) {
+    const files = new Map<string, string>(Object.entries(initial));
+    return {
+      app: {
+        vault: {
+          getMarkdownFiles: () =>
+            [...files.keys()].map((path) => ({
+              path,
+              basename: path.replace(/\.md$/, "").split("/").pop() ?? path,
+              extension: "md",
+              stat: { mtime: files.size },
+            })),
+          getAbstractFileByPath: (p: string) => (files.has(p) ? { path: p } : null),
+          cachedRead: (f: { path: string }) => Promise.resolve(files.get(f.path) ?? ""),
+          read: (f: { path: string }) => Promise.resolve(files.get(f.path) ?? ""),
+          modify: (f: { path: string }, content: string) => {
+            files.set(f.path, content);
+            return Promise.resolve();
+          },
+        },
+      } as never,
+      files,
+    };
+  }
+
+  it("get_outline lists headings with lines", async () => {
+    const { app } = makeVaultApp({
+      "Doc.md": "# Title\nintro\n## Alpha\nbody\n### Nested\nmore\n## Beta\nend\n",
+    });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "get_outline",
+      args: { path: "Doc" },
+    });
+    expect(res.output).toContain("# Title");
+    expect(res.output).toContain("## Alpha");
+    expect(res.output).toContain("### Nested");
+    expect(res.output).toContain("## Beta");
+    expect(res.output).toContain("line");
+  });
+
+  it("get_links reports outgoing and incoming", async () => {
+    const { app } = makeVaultApp({
+      "Home.md": "See [[Target]] and [md](Other.md)\n",
+      "Target.md": "# target\n",
+      "Other.md": "no links\n",
+      "Referrer.md": "points to [[Target]]\n",
+    });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "get_links",
+      args: { path: "Target", direction: "both" },
+    });
+    expect(res.output).toContain("Incoming");
+    expect(res.output).toContain("Home.md");
+    expect(res.output).toContain("Referrer.md");
+
+    const out = await executeChatTool(app, {
+      id: "2",
+      name: "get_links",
+      args: { path: "Home", direction: "outgoing" },
+    });
+    expect(out.output).toContain("[[Target]]");
+    expect(out.output).toContain("Other");
+  });
+
+  it("search_content finds body text with snippets", async () => {
+    const { app } = makeVaultApp({
+      "A.md": "hello brave world\n",
+      "B.md": "nothing here\n",
+    });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "search_content",
+      args: { query: "brave" },
+    });
+    expect(res.output).toContain("A.md");
+    expect(res.output).toContain("brave");
+    expect(res.output).not.toContain("B.md");
+  });
+
+  it("search_content supports regex and heading filter", async () => {
+    const { app } = makeVaultApp({
+      "Mix.md": "# Other\nsecret-42\n## Focus\nsecret-99\n",
+    });
+    const byRegex = await executeChatTool(app, {
+      id: "1",
+      name: "search_content",
+      args: { query: "secret-\\d+", regex: true },
+    });
+    expect(byRegex.output).toContain("secret-42");
+    expect(byRegex.output).toContain("secret-99");
+
+    const byHeading = await executeChatTool(app, {
+      id: "2",
+      name: "search_content",
+      args: { query: "secret", heading: "Focus" },
+    });
+    expect(byHeading.output).toContain("secret-99");
+    expect(byHeading.output).not.toContain("secret-42");
+  });
+
+  it("vault_stats counts notes, words and tags", async () => {
+    const { app } = makeVaultApp({
+      "One.md": "---\ntags:\n  - alpha\n---\nword word #beta\n",
+      "Two.md": "more words here #alpha\n",
+    });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "vault_stats",
+      args: {},
+    });
+    expect(res.output).toContain("notes: 2");
+    expect(res.output).toContain("words:");
+    expect(res.output).toContain("#alpha");
+    expect(res.output).toContain("#beta");
+  });
+});
+
+describe("executeChatTool / task depth & events", () => {
+  beforeEach(() => {
+    tasks.set([]);
+    projects.set([]);
+    checklists.set([]);
+    timeLogs.set([]);
+    customEventsStore.set([]);
+  });
+
+  it("complete_task marks done and undo restores status", async () => {
+    tasks.set([makeTask({ id: "t1", title: "Report", status: "progress", dateUID: "day-2026-07-10" })]);
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "complete_task",
+      args: { taskId: "Report" },
+    });
+    expect(get(tasks)[0].status).toBe("done");
+    expect(get(tasks)[0].completed).toBe(true);
+    await res.undo?.();
+    expect(get(tasks)[0].status).toBe("progress");
+  });
+
+  it("manage_checklist add/toggle/list/remove", async () => {
+    tasks.set([makeTask({ id: "t1", title: "Trip" })]);
+    const added = await executeChatTool(app, {
+      id: "1",
+      name: "manage_checklist",
+      args: { taskId: "t1", action: "add", title: "Pack bags" },
+    });
+    expect(added.output).toContain("Pack bags");
+    const list = await executeChatTool(app, {
+      id: "2",
+      name: "manage_checklist",
+      args: { taskId: "t1", action: "list" },
+    });
+    expect(list.output).toContain("[ ] Pack bags");
+
+    const toggled = await executeChatTool(app, {
+      id: "3",
+      name: "manage_checklist",
+      args: { taskId: "t1", action: "toggle", title: "Pack bags" },
+    });
+    expect(toggled.output).toContain("done");
+    expect(get(checklists)[0].checked).toBe(true);
+
+    await executeChatTool(app, {
+      id: "4",
+      name: "manage_checklist",
+      args: { taskId: "t1", action: "remove", title: "Pack bags" },
+    });
+    expect(get(checklists)).toHaveLength(0);
+  });
+
+  it("manage_events create/list/update/delete with confirm", async () => {
+    const created = await executeChatTool(app, {
+      id: "1",
+      name: "manage_events",
+      args: {
+        action: "create",
+        title: "Dentist",
+        startDate: "2026-07-15",
+        startTime: "10:00",
+        endTime: "11:00",
+        allDay: false,
+      },
+    });
+    expect(created.output).toContain("Dentist");
+    expect(get(customEventsStore)).toHaveLength(1);
+    const id = get(customEventsStore)[0].id;
+
+    const list = await executeChatTool(app, {
+      id: "2",
+      name: "manage_events",
+      args: { action: "list", dateFrom: "2026-07-01", dateTo: "2026-07-31" },
+    });
+    expect(list.output).toContain("Dentist");
+
+    await executeChatTool(app, {
+      id: "3",
+      name: "manage_events",
+      args: { action: "update", id, title: "Dentist follow-up" },
+    });
+    expect(get(customEventsStore)[0].title).toBe("Dentist follow-up");
+
+    const refused = await executeChatTool(app, {
+      id: "4",
+      name: "manage_events",
+      args: { action: "delete", id },
+    });
+    expect(refused.output).toMatch(/confirm/i);
+    expect(get(customEventsStore)).toHaveLength(1);
+
+    await executeChatTool(app, {
+      id: "5",
+      name: "manage_events",
+      args: { action: "delete", id, confirm: true },
+    });
+    expect(get(customEventsStore)).toHaveLength(0);
+  });
+
+  it("log_time add and list", async () => {
+    tasks.set([makeTask({ id: "t1", title: "Write docs" })]);
+    const added = await executeChatTool(app, {
+      id: "1",
+      name: "log_time",
+      args: { action: "add", taskId: "Write docs", minutes: 30, date: "2026-07-10" },
+    });
+    expect(added.output).toContain("30");
+    expect(get(timeLogs)).toHaveLength(1);
+    expect(get(timeLogs)[0].duration).toBe(30 * 60_000);
+
+    const list = await executeChatTool(app, {
+      id: "2",
+      name: "log_time",
+      args: { action: "list" },
+    });
+    expect(list.output).toContain("Write docs");
+  });
+});
+
+describe("executeChatTool / search_kanban", () => {
+  beforeEach(() => {
+    projects.set([
+      {
+        id: "p1",
+        name: "Launch",
+        color: "#fff",
+        icon: "",
+        folder: null,
+        archived: false,
+        sortOrder: 0,
+        createdAt: 1,
+      },
+      {
+        id: "p2",
+        name: "Personal",
+        color: "#fff",
+        icon: "",
+        folder: null,
+        archived: false,
+        sortOrder: 1,
+        createdAt: 1,
+      },
+    ]);
+    kanbanBoards.set([
+      {
+        id: "b1",
+        name: "Launch board",
+        icon: "rocket",
+        projectId: "p1",
+        createdAt: 1,
+        sortOrder: 0,
+        columns: [
+          { id: "c-todo", title: "To do", icon: "", color: "#888", statuses: ["todo"] },
+          { id: "c-doing", title: "In progress", icon: "", color: "#18f", statuses: ["progress"] },
+          { id: "c-done", title: "Done", icon: "", color: "#2a2", statuses: ["done"] },
+          { id: "c-ideas", title: "Ideas", icon: "", color: "#c8f", statuses: [] },
+        ],
+      },
+      {
+        id: "b2",
+        name: "Life board",
+        icon: "heart",
+        projectId: "p2",
+        createdAt: 1,
+        sortOrder: 1,
+        columns: [
+          { id: "c2-todo", title: "Backlog", icon: "", color: "#888", statuses: ["todo"] },
+          { id: "c2-done", title: "Finished", icon: "", color: "#2a2", statuses: ["done"] },
+        ],
+      },
+    ]);
+    tasks.set([
+      makeTask({
+        id: "t1",
+        title: "Ship landing page",
+        status: "progress",
+        projectId: "p1",
+        dateUID: "day-2026-07-10",
+      }),
+      makeTask({
+        id: "t2",
+        title: "Write release notes",
+        status: "todo",
+        projectId: "p1",
+        dateUID: "day-2026-07-11",
+      }),
+      makeTask({
+        id: "t3",
+        title: "Buy cake",
+        status: "done",
+        projectId: "p2",
+        dateUID: "day-2026-07-10",
+      }),
+      makeTask({
+        id: "t4",
+        title: "Someday idea",
+        status: "todo",
+        projectId: "p1",
+        kanbanColumnId: "c-ideas",
+        dateUID: "day-2026-07-20",
+      }),
+    ]);
+  });
+
+  it("lists all project boards when nothing is filtered", async () => {
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "search_kanban",
+      args: {},
+    });
+    expect(res.output).toContain("Launch board");
+    expect(res.output).toContain("Life board");
+    expect(res.output).toContain("Ship landing page");
+    expect(res.output).toContain("Buy cake");
+  });
+
+  it("filters by board name / project name / board id", async () => {
+    const byName = await executeChatTool(app, {
+      id: "1",
+      name: "search_kanban",
+      args: { board: "Launch" },
+    });
+    expect(byName.output).toContain("Ship landing page");
+    expect(byName.output).not.toContain("Buy cake");
+
+    const byProject = await executeChatTool(app, {
+      id: "2",
+      name: "search_kanban",
+      args: { board: "Personal" },
+    });
+    expect(byProject.output).toContain("Buy cake");
+    expect(byProject.output).not.toContain("Ship landing page");
+
+    const byId = await executeChatTool(app, {
+      id: "3",
+      name: "search_kanban",
+      args: { board: "b1" },
+    });
+    expect(byId.output).toContain("Write release notes");
+    expect(byId.output).not.toContain("Buy cake");
+  });
+
+  it("filters by column title and shows the column badge", async () => {
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "search_kanban",
+      args: { column: "In progress" },
+    });
+    expect(res.output).toContain("Ship landing page");
+    expect(res.output).toContain("[In progress]");
+    expect(res.output).not.toContain("Write release notes");
+  });
+
+  it("finds free-form column cards and filters by query text", async () => {
+    const freeForm = await executeChatTool(app, {
+      id: "1",
+      name: "search_kanban",
+      args: { column: "Ideas" },
+    });
+    expect(freeForm.output).toContain("Someday idea");
+    expect(freeForm.output).toContain("[Ideas]");
+
+    const byText = await executeChatTool(app, {
+      id: "2",
+      name: "search_kanban",
+      args: { query: "release" },
+    });
+    expect(byText.output).toContain("Write release notes");
+    expect(byText.output).not.toContain("Ship landing page");
+  });
+
+  it("filters by status and date range", async () => {
+    const done = await executeChatTool(app, {
+      id: "1",
+      name: "search_kanban",
+      args: { status: "done" },
+    });
+    expect(done.output).toContain("Buy cake");
+    expect(done.output).not.toContain("Ship landing page");
+
+    const range = await executeChatTool(app, {
+      id: "2",
+      name: "search_kanban",
+      args: { dateFrom: "2026-07-11", dateTo: "2026-07-11" },
+    });
+    expect(range.output).toContain("Write release notes");
+    expect(range.output).not.toContain("Ship landing page");
+  });
+
+  it("reports empty matches and unknown boards", async () => {
+    const empty = await executeChatTool(app, {
+      id: "1",
+      name: "search_kanban",
+      args: { query: "zzz-nothing" },
+    });
+    expect(empty.output).toMatch(/no kanban cards/i);
+
+    const unknown = await executeChatTool(app, {
+      id: "2",
+      name: "search_kanban",
+      args: { board: "ghost" },
+    });
+    expect(unknown.output).toMatch(/no kanban board/i);
+    expect(unknown.output).toContain("Launch board");
   });
 });

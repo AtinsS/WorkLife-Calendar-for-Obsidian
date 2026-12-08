@@ -133,6 +133,11 @@ export interface QuickAddPrefill {
   onTaskCreated?: (task: ITask) => void;
   /** Override AI on/off for this modal instance (defaults to settings) */
   aiEnabled?: boolean;
+  /**
+   * Inbox mode: create tasks without a date unless the user explicitly types one.
+   * dateUID stays empty so the task lands in «Входящие».
+   */
+  undated?: boolean;
 }
 
 /** User-touched form fields — these win over regex/parse. */
@@ -230,6 +235,8 @@ export class QuickAddModal extends Modal {
   private initialText = "";
   private startInMulti = false;
   private onTaskCreated: ((task: ITask) => void) | null;
+  /** Inbox: no date unless explicitly specified. */
+  private undated = false;
   private descEl: HTMLTextAreaElement | null = null;
   private subtaskListEl: HTMLElement | null = null;
   private subtaskTitles: string[] = [""];
@@ -257,12 +264,13 @@ export class QuickAddModal extends Modal {
     super(app);
     this.date = date;
     this.onSubmit = onSubmit ?? (() => { /* noop */ });
-    this.prefillTime = prefill.scheduledTime ?? null;
-    this.prefillEndTime = prefill.endTime ?? null;
+    this.prefillTime = prefill.undated === true ? null : prefill.scheduledTime ?? null;
+    this.prefillEndTime = prefill.undated === true ? null : prefill.endTime ?? null;
     this.onTaskCreated = prefill.onTaskCreated ?? null;
     this.initialText = prefill.initialText ?? "";
     // Defer mode switch to onOpen — UI must exist before setMode()
     if (prefill.initialMode === "multi") this.startInMulti = true;
+    this.undated = prefill.undated === true;
     this.extra = emptyExtraForm(this.prefillTime, this.prefillEndTime);
   }
 
@@ -282,14 +290,8 @@ export class QuickAddModal extends Modal {
 
     const dateChip = header.createDiv({ cls: "qa2-date-chip" });
     dateChip.createSpan({ text: "📅", cls: "qa2-date-chip-icon" });
-    let dateLabel = this.date.format("dddd, D MMMM");
-    if (this.prefillTime) {
-      dateLabel += this.prefillEndTime
-        ? ` · ${this.prefillTime}–${this.prefillEndTime}`
-        : ` · ${this.prefillTime}`;
-    }
     this.dateLabelEl = dateChip.createSpan({
-      text: dateLabel,
+      text: this.formatDateChipLabel(null),
       cls: "date-label",
     });
 
@@ -851,9 +853,15 @@ export class QuickAddModal extends Modal {
   /** Fill extra fields from regex parse unless the user already touched them. */
   private syncFormFromParse(parsed: ReturnType<typeof parseQuickInput>): void {
     const d = this.extra.dirty;
-    if (!d.date && parsed.date) {
-      this.extra.date = parsed.date.format("YYYY-MM-DD");
-      if (this.extraCtrls.date) this.extraCtrls.date.value = this.extra.date;
+    if (!d.date) {
+      if (parsed.date) {
+        this.extra.date = parsed.date.format("YYYY-MM-DD");
+        if (this.extraCtrls.date) this.extraCtrls.date.value = this.extra.date;
+      } else if (this.undated) {
+        // Date word removed from the command line — drop the implicit fill.
+        this.extra.date = null;
+        if (this.extraCtrls.date) this.extraCtrls.date.value = "";
+      }
     }
     if (!d.scheduledTime && parsed.scheduledTime) {
       this.extra.scheduledTime = formatTime(parsed.scheduledTime);
@@ -876,12 +884,25 @@ export class QuickAddModal extends Modal {
     // Keep header chip in sync with the effective day
     const eff = this.extra.dirty.date && this.extra.date
       ? wm(this.extra.date, "YYYY-MM-DD", true)
-      : parsed.date || this.date;
-    let label = (eff.isValid() ? eff : this.date).format("dddd, D MMMM");
+      : parsed.date || (this.undated ? null : this.date);
+    this.dateLabelEl.setText(this.formatDateChipLabel(eff));
+  }
+
+  /** Header chip text: concrete day, or «Без даты» when Inbox/undated has none. */
+  private formatDateChipLabel(eff: Moment | null): string {
+    const datePart = this.undated
+      ? (eff && eff.isValid() ? eff.format("dddd, D MMMM") : tRaw("tasks.panel.noDate"))
+      : (eff && eff.isValid() ? eff : this.date).format("dddd, D MMMM");
+    let label = datePart;
     const st = this.extra.scheduledTime;
     const en = this.extra.endTime;
     if (st) label += en ? ` · ${st}–${en}` : ` · ${st}`;
-    this.dateLabelEl.setText(label);
+    else if (this.prefillTime) {
+      label += this.prefillEndTime
+        ? ` · ${this.prefillTime}–${this.prefillEndTime}`
+        : ` · ${this.prefillTime}`;
+    }
+    return label;
   }
 
   private highlightPriority(p: "low" | "medium" | "high"): void {
@@ -900,12 +921,17 @@ export class QuickAddModal extends Modal {
     const dateIn = dateWrap.createEl("input", {
       type: "date",
       cls: "qa2-extra-input",
-      value: this.extra.date ?? this.date.format("YYYY-MM-DD"),
+      // Inbox opens blank — no implicit target day.
+      value: this.extra.date ?? (this.undated ? "" : this.date.format("YYYY-MM-DD")),
     });
-    if (!this.extra.date) this.extra.date = this.date.format("YYYY-MM-DD");
+    if (!this.extra.date && !this.undated) this.extra.date = this.date.format("YYYY-MM-DD");
     dateIn.addEventListener("change", () => {
       this.extra.date = dateIn.value || null;
       this.extra.dirty.date = true;
+      if (this.dateLabelEl) {
+        const m = this.extra.date ? wm(this.extra.date, "YYYY-MM-DD", true) : null;
+        this.dateLabelEl.setText(this.formatDateChipLabel(m));
+      }
     });
     this.extraCtrls.date = dateIn;
 
@@ -1567,30 +1593,50 @@ export class QuickAddModal extends Modal {
     const d = this.extra.dirty;
 
     // Date: form > parse > AI > modal default
-    let targetDate = this.date;
-    if (d.date && this.extra.date) {
-      const m = wm(this.extra.date, "YYYY-MM-DD", true);
-      if (m.isValid()) targetDate = m;
-    } else if (parsed.date) {
-      targetDate = parsed.date;
-    } else if (draft?.date) {
-      const m = wm(draft.date, "YYYY-MM-DD", true);
-      if (m.isValid()) targetDate = m;
+    // Inbox (undated): date stays EMPTY unless the user explicitly picks/types one.
+    let dateUID: string;
+    if (this.undated) {
+      if (d.date && this.extra.date) {
+        const m = wm(this.extra.date, "YYYY-MM-DD", true);
+        dateUID = m.isValid() ? getDateUID(m, "day") : "";
+      } else if (parsed.date) {
+        // Explicit date words in the command line («завтра», «+3», …).
+        dateUID = getDateUID(parsed.date, "day");
+      } else {
+        dateUID = "";
+      }
+    } else {
+      let targetDate = this.date;
+      if (d.date && this.extra.date) {
+        const m = wm(this.extra.date, "YYYY-MM-DD", true);
+        if (m.isValid()) targetDate = m;
+      } else if (parsed.date) {
+        targetDate = parsed.date;
+      } else if (draft?.date) {
+        const m = wm(draft.date, "YYYY-MM-DD", true);
+        if (m.isValid()) targetDate = m;
+      }
+      dateUID = getDateUID(targetDate, "day");
     }
-    const dateUID = getDateUID(targetDate, "day");
 
     // Times: form (if dirty) > parse > AI > prefill
+    // Inbox (undated): time stays EMPTY unless the user explicitly sets it in the form.
     let scheduledTime: string | undefined;
     let endTime: string | undefined;
-    if (d.scheduledTime && this.extra.scheduledTime) scheduledTime = formatTime(this.extra.scheduledTime);
-    else if (parsed.scheduledTime) scheduledTime = formatTime(parsed.scheduledTime);
-    else if (draft?.scheduledTime) scheduledTime = formatTime(draft.scheduledTime);
-    else if (this.prefillTime) scheduledTime = formatTime(this.prefillTime);
+    if (this.undated) {
+      if (d.scheduledTime && this.extra.scheduledTime) scheduledTime = formatTime(this.extra.scheduledTime);
+      if (d.endTime && this.extra.endTime) endTime = formatTime(this.extra.endTime);
+    } else {
+      if (d.scheduledTime && this.extra.scheduledTime) scheduledTime = formatTime(this.extra.scheduledTime);
+      else if (parsed.scheduledTime) scheduledTime = formatTime(parsed.scheduledTime);
+      else if (draft?.scheduledTime) scheduledTime = formatTime(draft.scheduledTime);
+      else if (this.prefillTime) scheduledTime = formatTime(this.prefillTime);
 
-    if (d.endTime && this.extra.endTime) endTime = formatTime(this.extra.endTime);
-    else if (parsed.endTime) endTime = formatTime(parsed.endTime);
-    else if (draft?.endTime) endTime = formatTime(draft.endTime);
-    else if (this.prefillEndTime) endTime = formatTime(this.prefillEndTime);
+      if (d.endTime && this.extra.endTime) endTime = formatTime(this.extra.endTime);
+      else if (parsed.endTime) endTime = formatTime(parsed.endTime);
+      else if (draft?.endTime) endTime = formatTime(draft.endTime);
+      else if (this.prefillEndTime) endTime = formatTime(this.prefillEndTime);
+    }
 
     // Project / priority / note / recurrence / deadline / work
     let projectId: string | null;
@@ -1714,12 +1760,8 @@ export class QuickAddModal extends Modal {
     const title = sanitizeTitle(draft.title);
     if (!title) return;
 
-    let targetDate = this.date;
-    if (draft.date) {
-      const m = wm(draft.date, "YYYY-MM-DD", true);
-      if (m.isValid()) targetDate = m;
-    }
-    const dateUID = getDateUID(targetDate, "day");
+    // Inbox (undated): date and time stay EMPTY — schedule later from the list.
+    const dateUID = this.undated ? "" : getDateUID(this.date, "day");
 
     const projectId = resolveProjectId(draft.projectName ?? null);
     const boundNotePath = draft.noteName ? resolveNotePath(this.app, draft.noteName) : null;
@@ -1728,8 +1770,10 @@ export class QuickAddModal extends Modal {
 
     let scheduledTime: string | undefined;
     let endTime: string | undefined;
-    if (draft.scheduledTime) scheduledTime = formatTime(draft.scheduledTime);
-    if (draft.endTime) endTime = formatTime(draft.endTime);
+    if (!this.undated) {
+      if (draft.scheduledTime) scheduledTime = formatTime(draft.scheduledTime);
+      if (draft.endTime) endTime = formatTime(draft.endTime);
+    }
 
     let estimatedTime = draft.estimatedMinutes ?? undefined;
     if (estimatedTime === undefined && scheduledTime && endTime) {

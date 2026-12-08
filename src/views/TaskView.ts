@@ -4,7 +4,7 @@ import { VIEW_TYPE_TASKS } from "../constants";
 import TaskPanel from "../task-tracker/TaskPanel.svelte";
 import { get } from "svelte/store";
 import { tRaw } from "../i18n";
-import { selectedDate, projects, taskFilter, removeProject, saveProjects } from "../task-tracker/stores";
+import { selectedDate, projects, taskFilter, activeTab, removeProject, saveProjects } from "../task-tracker/stores";
 import type { IProject } from "../task-tracker/types";
 import { flattenProjects, moveProject, visibleRows } from "../task-tracker/projectTree";
 import { ProjectFormModal, DeleteConfirmModal } from "../task-tracker/ProjectModal";
@@ -150,8 +150,22 @@ export default class TaskView extends ItemView {
     allBtn.createDiv({ cls: "task-view-sidebar-icon", text: "📂" });
     allBtn.createDiv({ cls: "task-view-sidebar-name", text: tRaw("tasks.tabs.all") });
     const filter: { projectId: string | null } = get(taskFilter);
-    if (filter.projectId === null) allBtn.addClass("active");
-    allBtn.addEventListener("click", () => taskFilter.update((f) => ({ ...f, projectId: null })));
+    const tabNow = get(activeTab);
+    if (filter.projectId === null && tabNow !== "inbox") allBtn.addClass("active");
+    allBtn.addEventListener("click", () => {
+      if (get(activeTab) === "inbox") activeTab.set("all");
+      taskFilter.update((f) => ({ ...f, projectId: null }));
+    });
+
+    // Inbox — undated task queue (independent of the project filter)
+    const inboxBtn = this.projectSidebar.createDiv({ cls: "task-view-sidebar-btn task-view-sidebar-inbox" });
+    inboxBtn.createDiv({ cls: "task-view-sidebar-icon", text: "📥" });
+    inboxBtn.createDiv({ cls: "task-view-sidebar-name", text: tRaw("tasks.kanban.inbox") });
+    if (tabNow === "inbox") inboxBtn.addClass("active");
+    inboxBtn.addEventListener("click", () => {
+      activeTab.set(get(activeTab) === "inbox" ? "all" : "inbox");
+      this.wireFilterHighlight();
+    });
 
     // Tree with nesting + drag&drop (drag over row: top/bottom = reorder, middle = nest)
     const rows = visibleRows(flattenProjects(projectList), this.collapsed);
@@ -260,8 +274,20 @@ export default class TaskView extends ItemView {
 
   private wireFilterHighlight(): void {
     this.tasksUnsub?.();
+    let lastTab = get(activeTab);
     this.tasksUnsub = taskFilter.subscribe(() => {
       this.renderProjectList(get(projects));
     });
+    // Sidebar «Входящие» highlight follows the status-tab store too.
+    const unsubTab = activeTab.subscribe((tab) => {
+      if (tab === lastTab) return;
+      lastTab = tab;
+      this.renderProjectList(get(projects));
+    });
+    const prev = this.tasksUnsub;
+    this.tasksUnsub = () => {
+      prev?.();
+      unsubTab();
+    };
   }
 }

@@ -4,7 +4,7 @@ import { momentFn, type Moment } from "../utils/moment";
 import type CalendarPlugin from "src/main";
 import { getDateUID } from "obsidian-daily-notes-interface";
 
-import type { ITask, IProject, ITaskTrackerData, IChecklistItem, TimeLog, TaskStatus, DateUID, IKanbanBoard, IKanbanColumnDef, RecurrenceConfig } from "./types";
+import type { ITask, IProject, ITaskTrackerData, IChecklistItem, TimeLog, TaskStatus, TaskTab, DateUID, IKanbanBoard, IKanbanColumnDef, RecurrenceConfig } from "./types";
 import { TASK_TRACKER_DATA_VERSION, migrateBoardsToProjects } from "./types";
 import { loadTaskData, saveTaskData, generateId } from "./storage";
 import { startTimer, resumeTimer, stopTimer, addTimeLog } from "./TimerManager";
@@ -46,7 +46,7 @@ function autoCleanupCompleted(): void {
 export const tasks = writable<ITask[]>([]);
 export const projects = writable<IProject[]>([]);
 export const selectedDate = writable<DateUID | null>(null);
-export const activeTab = writable<TaskStatus>("all");
+export const activeTab = writable<TaskTab>("all");
 export const taskFilter = writable<{
   projectId: string | null;
 }>({
