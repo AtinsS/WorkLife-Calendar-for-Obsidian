@@ -789,6 +789,79 @@ export const CHAT_TOOLS: AiToolDefinition[] = [
   },
 ];
 
+/** UI grouping for the chat tools modal — not shown as one flat list. */
+export interface ChatToolGroup {
+  id: string;
+  /** i18n key under `ai.askQa` for the group title. */
+  labelKey: string;
+  tools: string[];
+}
+
+export const CHAT_TOOL_GROUPS: ChatToolGroup[] = [
+  {
+    id: "tasks",
+    labelKey: "toolsGroupTasks",
+    tools: [
+      "create_task",
+      "list_tasks",
+      "update_task",
+      "delete_task",
+      "complete_task",
+      "generate_subtasks",
+      "extract_tasks",
+    ],
+  },
+  {
+    id: "planning",
+    labelKey: "toolsGroupPlanning",
+    tools: [
+      "list_projects",
+      "get_day_load",
+      "search_kanban",
+      "manage_checklist",
+      "manage_events",
+      "log_time",
+      "create_workout_plan",
+    ],
+  },
+  {
+    id: "notes",
+    labelKey: "toolsGroupNotes",
+    tools: [
+      "search_notes",
+      "read_note",
+      "create_note",
+      "append_note",
+      "edit_note",
+      "set_frontmatter",
+      "delete_note",
+      "rename_move_note",
+      "summarize_notes",
+    ],
+  },
+  {
+    id: "vault",
+    labelKey: "toolsGroupVault",
+    tools: [
+      "list_folder",
+      "list_tags",
+      "get_active_note",
+      "open_note",
+      "daily_note",
+      "get_outline",
+      "get_links",
+      "search_content",
+      "vault_stats",
+    ],
+  },
+];
+
+/** Tools offered to the model — minus the ones the user switched off. */
+export function filterEnabledTools(disabled?: string[] | null): AiToolDefinition[] {
+  const off = new Set(disabled ?? []);
+  return CHAT_TOOLS.filter((t) => !off.has(t.name));
+}
+
 // ---------------------------------------------------------------------------
 // Task tools
 // ---------------------------------------------------------------------------

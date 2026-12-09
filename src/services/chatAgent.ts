@@ -12,6 +12,7 @@ import {
   type AiConnection,
   type AiTokenUsage,
   type AiToolCall,
+  type AiToolDefinition,
   type StreamChatOptions,
 } from "./aiProvider";
 import { CHAT_TOOLS, executeChatTool } from "./aiChatTools";
@@ -92,6 +93,8 @@ export interface ChatAgentOptions {
   /** History + current user payload. Modified in place with tool turns. */
   messages: AiChatMessage[];
   toolsOn: boolean;
+  /** Tool definitions offered to the model. Defaults to the full catalog. */
+  tools?: AiToolDefinition[];
   signal: AbortSignal;
   temperature?: number;
   topP?: number;
@@ -126,6 +129,7 @@ export async function runChatAgent(opts: ChatAgentOptions): Promise<ChatAgentRes
     model,
     messages,
     toolsOn,
+    tools,
     signal,
     temperature,
     topP,
@@ -141,6 +145,7 @@ export async function runChatAgent(opts: ChatAgentOptions): Promise<ChatAgentRes
   } = opts;
 
   let toolsActive = toolsOn;
+  const toolDefs = tools ?? CHAT_TOOLS;
   let toolBatches = 0;
   let text = "";
   const usedTools: string[] = [];
@@ -150,7 +155,7 @@ export async function runChatAgent(opts: ChatAgentOptions): Promise<ChatAgentRes
 
   for (;;) {
     const captured: AiToolCall[] = [];
-    const allowTools = toolsActive && toolBatches < MAX_TOOL_ROUNDS;
+    const allowTools = toolsActive && toolDefs.length > 0 && toolBatches < MAX_TOOL_ROUNDS;
     try {
       text = await streamAiChat(conn, model, messages, {
         signal,
@@ -162,7 +167,7 @@ export async function runChatAgent(opts: ChatAgentOptions): Promise<ChatAgentRes
         onReasoning,
         onDelta,
         onProgress,
-        tools: allowTools ? CHAT_TOOLS : undefined,
+        tools: allowTools ? toolDefs : undefined,
         onToolCalls: (calls) => {
           captured.push(...calls);
         },

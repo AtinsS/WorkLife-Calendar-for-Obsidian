@@ -1,5 +1,10 @@
 import { get } from "svelte/store";
-import { executeChatTool, CHAT_TOOLS } from "../aiChatTools";
+import {
+  executeChatTool,
+  CHAT_TOOLS,
+  CHAT_TOOL_GROUPS,
+  filterEnabledTools,
+} from "../aiChatTools";
 import { tasks, projects, checklists, timeLogs, kanbanBoards } from "../../task-tracker/stores";
 import { customEventsStore } from "../customEvents";
 import type { ITask } from "../../task-tracker/types";
@@ -67,6 +72,25 @@ describe("CHAT_TOOLS", () => {
       expect(t.parameters.type).toBe("object");
       expect(t.description.length).toBeGreaterThan(10);
     }
+  });
+});
+
+describe("CHAT_TOOL_GROUPS / filterEnabledTools", () => {
+  it("puts every tool in exactly one group", () => {
+    const grouped = CHAT_TOOL_GROUPS.flatMap((g) => g.tools);
+    expect(new Set(grouped).size).toBe(grouped.length);
+    expect(new Set(grouped)).toEqual(new Set(CHAT_TOOLS.map((t) => t.name)));
+  });
+
+  it("drops disabled tools and keeps the rest", () => {
+    const all = filterEnabledTools();
+    expect(all).toHaveLength(CHAT_TOOLS.length);
+
+    const withoutOne = filterEnabledTools(["create_task"]);
+    expect(withoutOne.map((t) => t.name)).not.toContain("create_task");
+    expect(withoutOne).toHaveLength(CHAT_TOOLS.length - 1);
+
+    expect(filterEnabledTools(CHAT_TOOLS.map((t) => t.name))).toHaveLength(0);
   });
 });
 

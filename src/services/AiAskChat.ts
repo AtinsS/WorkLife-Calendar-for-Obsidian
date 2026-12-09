@@ -23,8 +23,9 @@ import {
   runChatAgent,
   type ChatStyle,
 } from "./chatAgent";
-import { CHAT_TOOLS } from "./aiChatTools";
+import { filterEnabledTools } from "./aiChatTools";
 import { openChatPicker } from "./ChatPickerModal";
+import { openChatToolsModal } from "./ChatToolsModal";
 import {
   analyzeModelInternetSupport,
   buildSearchPlanPrompt,
@@ -449,10 +450,12 @@ export class AiAskChat {
     this.statusEl.createSpan({ cls: "ai-sch-status-text", text: "" });
 
     // ── Solid unified composer (Claude/ChatGPT-style shell, not glass) ──
-    const composer = this.root.createDiv({ cls: "ai-ask-composer-shell" });
-
-    this.chipsRowEl = composer.createDiv({ cls: "ai-ask-chips" });
+    // Note/selection chips live OUTSIDE the input box so the field stays clean.
+    const footer = this.root.createDiv({ cls: "ai-ask-footer" });
+    this.chipsRowEl = footer.createDiv({ cls: "ai-ask-chips" });
     this.renderChips();
+
+    const composer = footer.createDiv({ cls: "ai-ask-composer-shell" });
 
     this.inputEl = composer.createEl("textarea", {
       cls: "ai-ask-input",
@@ -508,7 +511,7 @@ export class AiAskChat {
     });
     toolsBtn.addEventListener("click", (e) => {
       e.preventDefault();
-      this.openToolsMenu(e);
+      this.openToolsModal();
     });
 
     this.barTogglesEl = toolsRow.createDiv({ cls: "ai-ask-websearch ai-ask-websearch--bar" });
@@ -614,7 +617,10 @@ export class AiAskChat {
 
   /** Public send with an explicit message (used by editor context menu). */
   sendText(text: string): void {
-    if (this.inputEl) this.inputEl.value = text;
+    if (this.inputEl) {
+      this.inputEl.value = text;
+      this.autoGrowInput();
+    }
     void this.send();
   }
 
@@ -649,7 +655,8 @@ export class AiAskChat {
     const el = this.inputEl;
     if (!el) return;
     el.style.height = "auto";
-    const max = 160;
+    // Keep in sync with `max-height` on `.ai-ask-composer-shell .ai-ask-input`.
+    const max = Math.min(420, Math.round(window.innerHeight * 0.45));
     el.style.height = `${Math.min(el.scrollHeight, max)}px`;
     el.style.overflowY = el.scrollHeight > max ? "auto" : "hidden";
     if (this.sendBtn && !this.isRunning) {
@@ -657,20 +664,13 @@ export class AiAskChat {
     }
   }
 
-  /** Catalog of agent tools the chat can run (read-only menu). */
-  private openToolsMenu(e: MouseEvent): void {
-    const menu = new Menu();
-    menu.addItem((item) => {
-      item.setTitle(tRaw("ai.askQa.toolsMenuTitle")).setDisabled(true);
+  /** Toggles for the tools the agent may call, grouped by category. */
+  private openToolsModal(): void {
+    const opts = get(settings) as { aiChatDisabledTools?: string[] };
+    openChatToolsModal(this.app, opts.aiChatDisabledTools ?? [], (disabled) => {
+      settings.update((s) => ({ ...s, aiChatDisabledTools: disabled }));
+      writeChatOption(this.app, { aiChatDisabledTools: disabled });
     });
-    menu.addSeparator();
-    for (const tool of CHAT_TOOLS) {
-      const short = (tool.description || "").split(/(?<=\.)\s/)[0].slice(0, 90);
-      menu.addItem((item) => {
-        item.setTitle(`🔧 ${tool.name} — ${short}`).setDisabled(true);
-      });
-    }
-    menu.showAtMouseEvent(e);
   }
 
   // ── @-mentions: pin a note into chat context from the composer ────────────
@@ -844,7 +844,6 @@ export class AiAskChat {
       const item = row.createDiv({
         cls: `ai-ask-chip ai-ask-chip--note${pinned ? " is-pinned" : ""}`,
       });
-      item.createSpan({ text: pinned ? "📌" : "📄", cls: "ai-ask-chip-icon" });
       item.createSpan({ text: file.basename, cls: "ai-ask-chip-text" });
       const pinLabel = pinned ? tRaw("ai.askQa.ctxUnpin") : tRaw("ai.askQa.ctxPin");
       const pin = item.createEl("button", {
@@ -881,7 +880,6 @@ export class AiAskChat {
 
     if (this.selection) {
       const chip = row.createDiv({ cls: "ai-ask-chip ai-ask-chip--sel" });
-      chip.createSpan({ text: "✂️", cls: "ai-ask-chip-icon" });
       const preview =
         this.selection.text.length > 60
           ? `${this.selection.text.slice(0, 60)}…`
@@ -1645,6 +1643,7 @@ export class AiAskChat {
       aiChatMaxTokens?: number;
       aiChatSystemPrompt?: string;
       aiChatToolsEnabled?: boolean;
+      aiChatDisabledTools?: string[];
       ollamaContextSize?: number;
     };
     if (!opts.ollamaEnabled) {
@@ -1688,6 +1687,7 @@ export class AiAskChat {
       const userContent = blocks.join("\n\n");
 
       const toolsOn = opts.aiChatToolsEnabled !== false;
+      const enabledTools = toolsOn ? filterEnabledTools(opts.aiChatDisabledTools) : [];
       const systemPrompt = buildChatSystemPrompt({
         style: this.chatStyle,
         about: opts.userAbout,
@@ -1695,7 +1695,7 @@ export class AiAskChat {
         extraPrompt: opts.aiChatSystemPrompt,
         aiLabel: this.aiLabel,
         defaultAiLabel: tRaw("ai.askQa.ai"),
-        toolsOn,
+        toolsOn: enabledTools.length > 0,
         webSearchOn: this.webSearchOn,
         webOutcome: webContext ? "ok" : this.lastWebOutcome,
       });
@@ -1785,7 +1785,8 @@ export class AiAskChat {
         conn,
         model,
         messages: chatMessages,
-        toolsOn,
+        toolsOn: enabledTools.length > 0,
+        tools: enabledTools,
         signal: this.abort.signal,
         temperature,
         topP,

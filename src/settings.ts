@@ -262,6 +262,8 @@ export interface ISettings {
   aiChatSystemPrompt?: string;
   /** Let the chat model call app tools (tasks, notes). */
   aiChatToolsEnabled?: boolean;
+  /** Tool names hidden from the chat agent (per-tool switches in the Tools modal). */
+  aiChatDisabledTools?: string[];
   /** Саммари заметок (ПКМ → папка / выделение) */
   aiSummaryEnabled: boolean;
   /** Разбить задачу на подзадачи (ПКМ → задача) */
@@ -428,6 +430,7 @@ export const defaultSettings = Object.freeze({
   aiChatMaxTokens: 0,
   aiChatSystemPrompt: "",
   aiChatToolsEnabled: true,
+  aiChatDisabledTools: [] as string[],
   aiChatStyle: "open" as const,
   aiWebSearchEnabled: true,
   aiSummaryEnabled: true,
