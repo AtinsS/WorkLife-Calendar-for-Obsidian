@@ -132,6 +132,18 @@ describe("formatSearchContext", () => {
 
   it("returns empty string when no results", () => {
     expect(formatSearchContext([])).toBe("");
+    expect(formatSearchContext([], "q", [])).toBe("");
+  });
+
+  it("appends fetched page contents when provided", () => {
+    const block = formatSearchContext(
+      [{ title: "T", url: "https://u", snippet: "S" }],
+      "q",
+      [{ url: "https://u", title: "T", text: "Full article body here." }],
+    );
+    expect(block).toContain("Fetched page contents");
+    expect(block).toContain("Full article body here.");
+    expect(block).toContain("https://u");
   });
 });
 

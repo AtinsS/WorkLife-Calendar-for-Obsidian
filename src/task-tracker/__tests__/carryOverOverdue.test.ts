@@ -109,4 +109,27 @@ describe("carryOverOverdueTasks respects carryOverOverdue setting", () => {
       expect(t.dateUID.startsWith(todayUIDPrefix())).toBe(false);
     }
   });
+
+  it("does not move recurring series members off their slot", () => {
+    settings.update((s) => ({ ...s, carryOverOverdue: true }));
+    const parent = makeOverdueTask({
+      id: "rec-parent",
+      title: "Daily",
+      recurrence: { type: "daily", interval: 1 },
+    });
+    const instance = makeOverdueTask({
+      id: "rec-inst",
+      title: "Daily",
+      isRecurringInstance: true,
+      parentTaskId: "rec-parent",
+    });
+    tasks.set([parent, instance]);
+
+    carryOverOverdueTasks();
+
+    for (const t of get(tasks)) {
+      expect(t.carriedOverFrom).toBeUndefined();
+      expect(t.dateUID.startsWith(todayUIDPrefix())).toBe(false);
+    }
+  });
 });

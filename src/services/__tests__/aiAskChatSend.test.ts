@@ -462,3 +462,51 @@ describe("AiAskChat.send — failure paths", () => {
     expect(root.querySelector(".ai-ask-status.error")).toBeFalsy();
   });
 });
+
+describe("AiAskChat edit / regenerate", () => {
+  interface EditableChat extends SendableChat {
+    editUserMessage(index: number): void;
+    regenerateAssistant(index: number): Promise<void>;
+    prefill(text: string): void;
+  }
+
+  type Msgs = Array<{ role: string; text: string }>;
+  const msgs = (c: unknown) => (c as unknown as { messages: Msgs }).messages;
+
+  it("edit replaces the user turn and drops later replies", async () => {
+    streamMock.mockResolvedValueOnce("first answer");
+    const { chat } = makeChat();
+    chat.prefill("hi");
+    await chat.send();
+    expect(msgs(chat)).toHaveLength(2);
+
+    const editable = chat as EditableChat;
+    editable.editUserMessage(0);
+    streamMock.mockResolvedValueOnce("second answer");
+    editable.prefill("hi edited");
+    await editable.send();
+
+    const saved = msgs(editable);
+    expect(saved).toHaveLength(2);
+    expect(saved[0]).toMatchObject({ role: "user", text: "hi edited" });
+    expect(saved[1]).toMatchObject({ role: "assistant", text: "second answer" });
+    expect(streamMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("regenerate re-runs the turn and replaces only the assistant reply", async () => {
+    streamMock.mockResolvedValueOnce("draft one");
+    const { chat } = makeChat();
+    chat.prefill("question");
+    await chat.send();
+
+    const editable = chat as EditableChat;
+    streamMock.mockResolvedValueOnce("draft two");
+    await editable.regenerateAssistant(1);
+
+    const saved = msgs(editable);
+    expect(saved).toHaveLength(2);
+    expect(saved[0]).toMatchObject({ role: "user", text: "question" });
+    expect(saved[1]).toMatchObject({ role: "assistant", text: "draft two" });
+    expect(chat.isRunning).toBe(false);
+  });
+});

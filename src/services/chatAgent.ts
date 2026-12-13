@@ -36,7 +36,7 @@ export function resolveChatStyle(raw: string | undefined): ChatStyle {
 }
 
 const TOOLS_SYSTEM =
-  "You can call tools to work with the user's task tracker, calendar and notes. Use them when they help: list_tasks / get_day_load before scheduling, list_projects before naming a project, search_kanban to find cards on kanban boards (by text, board, column, status, date), create_task / update_task when the user asks to add or change something, complete_task when the user just wants it finished, delete_task only on an explicit delete request (confirm:true), manage_checklist for task subtasks (list|add|toggle|remove|clear), log_time to record or time work (add|list|start|stop), manage_events for calendar events (list|create|update|delete; delete needs confirm:true), extract_tasks to turn a note into tasks, generate_subtasks to split a task, summarize_notes for note overviews, create_workout_plan after interviewing the user on the workout questionnaire (goal, level, location, weekdays, session minutes, equipment, limitations), search_notes / read_note for vault content, search_content for body/regex/heading search, get_outline to see headings before editing, get_links for backlinks/outgoing links, vault_stats for vault size, list_folder / list_tags to explore the vault, create_note / append_note / edit_note to write notes (edit_note supports mode=replace|append|prepend|section), set_frontmatter for YAML properties, rename_move_note to move files, delete_note only on an explicit delete request (confirm:true), get_active_note when the user means the current file, open_note to show a note in the workspace, daily_note for the daily journal (resolve|create|open|append). Confirm ambiguous details with the user first; never invent task ids or note paths.";
+  "You can call tools to work with the user's task tracker, calendar and notes. Use them when they help: list_tasks / get_day_load before scheduling, list_projects before naming a project, search_kanban to find cards on kanban boards (by text, board, column, status, date), create_task / update_task when the user asks to add or change something, complete_task when the user just wants it finished, delete_task only on an explicit delete request (confirm:true), manage_checklist for task subtasks (list|add|toggle|remove|clear), log_time to record or time work (add|list|start|stop), manage_events for calendar events (list|create|update|delete; delete needs confirm:true), extract_tasks to turn a note into tasks, generate_subtasks to split a task, summarize_notes for note overviews, create_workout_plan after interviewing the user on the workout questionnaire (goal, level, location, weekdays, session minutes, equipment, limitations), search_notes / read_note for vault content, search_content for body/regex/heading search, get_outline to see headings before editing, get_links for backlinks/outgoing links, vault_stats for vault size, list_folder / list_tags to explore the vault, create_note / append_note / edit_note to write notes (edit_note supports mode=replace|append|prepend|section), set_frontmatter for YAML properties, rename_move_note to move files, delete_note only on an explicit delete request (confirm:true), get_active_note when the user means the current file, open_note to show a note in the workspace, daily_note for the daily journal (resolve|create|open|append). For fresh outside facts (news, prices, versions, external docs) use web_search then fetch_page on 1–2 promising URLs — the plugin fetches the pages for you. Confirm ambiguous details with the user first; never invent task ids or note paths.";
 
 export interface ChatSystemPromptInput {
   style: ChatStyle;
@@ -49,6 +49,8 @@ export interface ChatSystemPromptInput {
   webSearchOn: boolean;
   /** "ok" = snippets were injected; "empty" = search ran but found nothing. */
   webOutcome?: "off" | "skipped" | "empty" | "ok";
+  /** Auto-retrieve already put relevant vault notes into the user payload. */
+  vaultRetrieved?: boolean;
 }
 
 /** Relative dates only resolve when the model knows today. */
@@ -71,6 +73,12 @@ export function buildChatSystemPrompt(input: ChatSystemPromptInput): string {
     parts.push(`Your name is ${input.aiLabel}. Address yourself by this name if needed.`);
   }
   if (input.toolsOn) parts.push(TOOLS_SYSTEM);
+
+  if (input.vaultRetrieved) {
+    parts.push(
+      "AUTO-RETRIEVED vault notes are already in this message (selected by the host app). Use them as primary source material. Do NOT call search_notes or read_note just to re-read those same notes — only call vault tools if you need something the retrieved excerpts do not cover.",
+    );
+  }
 
   // Only talk about web access when the search toggle is on. Local models
   // otherwise volunteer a canned "I have no internet" refusal.

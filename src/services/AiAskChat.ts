@@ -37,6 +37,8 @@ import {
   type SearchPlan,
   type WebSearchResult,
 } from "./webSearch";
+import { fetchTopPages, withTimeout } from "./pageFetch";
+import { retrieveVaultContext } from "./vaultSearch";
 import { errorMessage } from "../utils/sanitize";
 import { renderInline, renderMarkdown } from "../ui/markdown";
 import { showTypingDots, showModelCaption } from "../ui/typingDots";
@@ -130,6 +132,8 @@ export class AiAskChat {
   private messages: ChatMsg[] = [];
   private isRunning = false;
   private abort: AbortController | null = null;
+  /** When set, the next send() replaces this user message instead of appending. */
+  private pendingEditIndex: number | null = null;
 
   /** Display names from settings — user name replaces «Вы», aiName replaces «ИИ». */
   private userLabel: string;
@@ -155,6 +159,7 @@ export class AiAskChat {
   private tokenTotalEl: HTMLElement | null = null;
   private chatStyle: ChatStyle;
   private webSearchOn: boolean;
+  private vaultRetrieveOn: boolean;
   private thinkingOn: boolean;
   private lastWebSources: Array<{ title: string; url: string; snippet: string }> = [];
   /** Why the last turn has (no) web context — drives the system-prompt wording. */
@@ -197,12 +202,14 @@ export class AiAskChat {
       aiName?: string;
       aiChatStyle?: ChatStyle;
       aiWebSearchEnabled?: boolean;
+      aiVaultRetrieveEnabled?: boolean;
       aiChatThinking?: boolean;
     };
     this.userLabel = (opts.userName || "").trim() || tRaw("ai.askQa.you");
     this.aiLabel = (opts.aiName || "").trim() || tRaw("ai.askQa.ai");
     this.chatStyle = resolveChatStyle(opts.aiChatStyle);
     this.webSearchOn = opts.aiWebSearchEnabled === true;
+    this.vaultRetrieveOn = opts.aiVaultRetrieveEnabled !== false;
     this.thinkingOn = opts.aiChatThinking === true;
   }
 
@@ -996,6 +1003,22 @@ export class AiAskChat {
       this.renderBarToggles();
     });
 
+    const vaultBtn = row.createEl("button", {
+      cls: `ai-sch-btn ai-ask-bar-btn ai-ask-websearch-btn${this.vaultRetrieveOn ? " is-active" : ""}`,
+      text: "\u{1F4DA}",
+      attr: {
+        type: "button",
+        title: tRaw("ai.askQa.vaultRetrieveHint"),
+        "aria-pressed": this.vaultRetrieveOn ? "true" : "false",
+      },
+    });
+    vaultBtn.addEventListener("click", () => {
+      this.vaultRetrieveOn = !this.vaultRetrieveOn;
+      settings.update((s) => ({ ...s, aiVaultRetrieveEnabled: this.vaultRetrieveOn }));
+      writeChatOption(this.app, { aiVaultRetrieveEnabled: this.vaultRetrieveOn });
+      this.renderBarToggles();
+    });
+
     const thinkBtn = row.createEl("button", {
       cls: `ai-sch-btn ai-ask-bar-btn ai-ask-websearch-btn${this.thinkingOn ? " is-active" : ""}`,
       text: "\u{1F4A1}",
@@ -1068,6 +1091,46 @@ export class AiAskChat {
         }),
       },
     });
+  }
+
+  /**
+   * Auto-retrieve top vault notes for this message and inject them into the
+   * prompt. Saves the model a search_notes/read_note tool round-trip.
+   */
+  private async gatherVaultContext(
+    text: string,
+    noteContext?: string,
+  ): Promise<string> {
+    if (!this.vaultRetrieveOn) return "";
+    const exclude = new Set<string>(this.files.map((f) => f.path));
+    // Query = the user's words, lightly grounded in the attached note topic.
+    const topic = (noteContext || "").split(/\n/).slice(0, 3).join(" ");
+    const query = `${text} ${topic}`.trim().slice(0, 400);
+
+    try {
+      const { context, paths } = await retrieveVaultContext({
+        files: this.app.vault.getMarkdownFiles().map((f) => ({
+          path: f.path,
+          basename: f.basename,
+          mtime: f.stat?.mtime,
+        })),
+        read: (f) => {
+          const file = this.app.vault.getMarkdownFiles().find((x) => x.path === f.path);
+          return file
+            ? this.app.vault.cachedRead(file)
+            : Promise.resolve("");
+        },
+        query,
+        excludePaths: exclude,
+        limit: 3,
+        maxCharsPerNote: 1200,
+      });
+      if (!context) return "";
+      this.setStatus(`${tRaw("ai.askQa.vaultRetrieved")}: ${paths.length}`, "idle");
+      return context;
+    } catch {
+      return "";
+    }
   }
 
   /**
@@ -1145,8 +1208,31 @@ export class AiAskChat {
       }
       this.lastWebSources = results;
       this.lastWebOutcome = "ok";
-      this.setStatus(`${tRaw("ai.askQa.webSearch")}: ${results.length}`, "idle");
-      return formatSearchContext(results, queries.slice(0, 2).join(" | "));
+
+      // Perplexity-style deep read: pull main text of the top hits so the
+      // model answers from page content, not just search snippets.
+      // Hard budget — a dead host must not stall the chat for minutes.
+      this.setStatus(tRaw("ai.askQa.webReading"), "busy");
+      let pages: Array<{ url: string; title?: string; text: string }> = [];
+      try {
+        pages = await withTimeout(
+          fetchTopPages(
+            results.map((r) => r.url),
+            { maxPages: 2, maxChars: 2500, signal, timeoutMs: 6000 },
+          ),
+          10_000,
+          signal,
+        );
+      } catch (e) {
+        if ((e as Error)?.name === "AbortError" || signal?.aborted) throw e;
+        pages = [];
+      }
+
+      this.setStatus(
+        `${tRaw("ai.askQa.webSearch")}: ${results.length}${pages.length ? ` + ${pages.length} ${tRaw("ai.askQa.webPagesRead")}` : ""}`,
+        "idle",
+      );
+      return formatSearchContext(results, queries.slice(0, 2).join(" | "), pages);
     } catch (e) {
       if ((e as Error)?.name === "AbortError") throw e;
       this.lastWebSources = [];
@@ -1200,10 +1286,42 @@ export class AiAskChat {
       return;
     }
     el.empty();
-    for (const m of this.messages) {
-      this.appendBubble(el, m.role, m.text, false, m.thinking, m.tools, m.usage, m.toolResults);
+    for (let i = 0; i < this.messages.length; i++) {
+      const m = this.messages[i];
+      this.appendBubble(el, m.role, m.text, false, m.thinking, m.tools, m.usage, m.toolResults, i);
     }
     el.scrollTop = el.scrollHeight;
+  }
+
+  /** Load a user message into the composer and drop later turns on the next send. */
+  private editUserMessage(index: number): void {
+    if (this.isRunning) return;
+    const msg = this.messages[index];
+    if (!msg || msg.role !== "user") return;
+    if (this.inputEl) {
+      this.inputEl.value = msg.text;
+      this.autoGrowInput();
+      this.inputEl.focus();
+    }
+    this.pendingEditIndex = index;
+    this.setStatus(tRaw("ai.askQa.editPending"), "idle");
+  }
+
+  /** Drop the assistant reply (and later turns) and re-run the turn after the last user message. */
+  private async regenerateAssistant(index: number): Promise<void> {
+    if (this.isRunning) return;
+    const msg = this.messages[index];
+    if (!msg || msg.role !== "assistant") return;
+
+    // Walk back to the user prompt that produced this reply.
+    let userIndex = index - 1;
+    while (userIndex >= 0 && this.messages[userIndex].role !== "user") userIndex--;
+    if (userIndex < 0) return;
+
+    this.messages = this.messages.slice(0, index); // keep through user, drop this answer
+    this.persistState();
+    this.renderMessages();
+    await this.runTurn();
   }
 
   private beginStream(): void {
@@ -1245,6 +1363,7 @@ export class AiAskChat {
     tools?: string[],
     usage?: AiTokenUsage,
     toolResults?: string[],
+    msgIndex?: number,
   ): void {
     const row = host.createDiv({ cls: `ai-ask-msg ai-ask-msg--${role}` });
     const avatar = row.createDiv({ cls: "ai-ask-msg-avatar" });
@@ -1326,14 +1445,15 @@ export class AiAskChat {
     }
 
     // Message actions live in the right-click menu (a hover bar squashes narrow panes)
-    this.mountMsgActions(body, role, text);
+    this.mountMsgActions(body, role, text, msgIndex);
   }
 
-  /** Right-click menu for a whole message: copy / to note / make task / rewrite. */
+  /** Right-click menu for a whole message: copy / edit / regenerate / to note / rewrite. */
   private mountMsgActions(
     body: HTMLElement,
     role: "user" | "assistant",
     text: string,
+    msgIndex?: number,
   ): void {
     body.addEventListener("contextmenu", (e) => {
       const view = body.ownerDocument.defaultView ?? window;
@@ -1342,11 +1462,16 @@ export class AiAskChat {
         this.showSelectionMenu(e, sel);
         return;
       }
-      this.showMessageMenu(e, role, text);
+      this.showMessageMenu(e, role, text, msgIndex);
     });
   }
 
-  private showMessageMenu(e: MouseEvent, role: "user" | "assistant", text: string): void {
+  private showMessageMenu(
+    e: MouseEvent,
+    role: "user" | "assistant",
+    text: string,
+    msgIndex?: number,
+  ): void {
     e.preventDefault();
     const menu = new Menu();
     menu.addItem((item) => {
@@ -1358,6 +1483,22 @@ export class AiAskChat {
           new Notice(tRaw("ai.askQa.copied"));
         });
     });
+    if (role === "user" && msgIndex != null && !this.isRunning) {
+      menu.addItem((item) => {
+        item
+          .setTitle(tRaw("ai.askQa.actEdit"))
+          .setIcon("pencil")
+          .onClick(() => this.editUserMessage(msgIndex));
+      });
+    }
+    if (role === "assistant" && msgIndex != null && !this.isRunning) {
+      menu.addItem((item) => {
+        item
+          .setTitle(tRaw("ai.askQa.actRegenerate"))
+          .setIcon("refresh-cw")
+          .onClick(() => void this.regenerateAssistant(msgIndex));
+      });
+    }
     if (role === "assistant") {
       menu.addItem((item) => {
         item
@@ -1651,14 +1792,51 @@ export class AiAskChat {
       return;
     }
 
-    this.isRunning = true;
     this.hideMentionPopup();
-    this.messages.push({ role: "user", text: text.slice(0, MAX_MSG_CHARS) });
+    const trimmed = text.slice(0, MAX_MSG_CHARS);
+
+    if (this.pendingEditIndex != null) {
+      // Edit-in-place: keep earlier turns, replace the edited user message, drop the rest.
+      const idx = Math.max(0, Math.min(this.pendingEditIndex, this.messages.length - 1));
+      this.messages = this.messages.slice(0, idx);
+      this.messages.push({ role: "user", text: trimmed });
+      this.pendingEditIndex = null;
+    } else {
+      this.messages.push({ role: "user", text: trimmed });
+    }
     this.persistState();
     if (this.inputEl) {
       this.inputEl.value = "";
       this.autoGrowInput();
     }
+    await this.runTurn();
+  }
+
+  /** Stream one assistant turn for `this.messages` ending with a user message. */
+  private async runTurn(): Promise<void> {
+    if (this.isRunning) return;
+    const opts = get(settings) as {
+      ollamaEnabled?: boolean;
+      ollamaUrl?: string;
+      ollamaModel?: string;
+      userAbout?: string;
+      aiTone?: string;
+      aiChatTemperature?: number;
+      aiChatTopP?: number;
+      aiChatMaxTokens?: number;
+      aiChatSystemPrompt?: string;
+      aiChatToolsEnabled?: boolean;
+      aiChatDisabledTools?: string[];
+      ollamaContextSize?: number;
+    };
+    if (!opts.ollamaEnabled) {
+      new Notice(tRaw("ai.needOllama"));
+      return;
+    }
+    const text = this.messages[this.messages.length - 1]?.text ?? "";
+    if (!text.trim()) return;
+
+    this.isRunning = true;
     this.abort = new AbortController();
     this.setSendRunning(true);
     this.root.addClass("scanning", "generating");
@@ -1679,9 +1857,11 @@ export class AiAskChat {
         context,
         history,
       );
+      const vaultContext = await this.gatherVaultContext(text, context);
 
       const blocks: string[] = [];
       if (context) blocks.push(`Note context:\n${context}`);
+      if (vaultContext) blocks.push(vaultContext);
       if (webContext) blocks.push(webContext);
       blocks.push(text);
       const userContent = blocks.join("\n\n");
@@ -1698,6 +1878,7 @@ export class AiAskChat {
         toolsOn: enabledTools.length > 0,
         webSearchOn: this.webSearchOn,
         webOutcome: webContext ? "ok" : this.lastWebOutcome,
+        vaultRetrieved: Boolean(vaultContext),
       });
 
       // Prior turns travel as real role messages — flattening them into one user

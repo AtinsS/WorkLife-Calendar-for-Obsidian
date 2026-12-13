@@ -70,6 +70,8 @@ export interface ISettings {
   aiChatStyle?: "open" | "brainstorm" | "advisor";
   /** Plugin-side web search for the chat (Ollama models cannot browse) */
   aiWebSearchEnabled?: boolean;
+  /** Auto-retrieve relevant vault notes into chat context (saves tool-round tokens) */
+  aiVaultRetrieveEnabled?: boolean;
   helloShowTasksBtn?: boolean;
   helloShowAnalyticsBtn?: boolean;
   helloShowFinanceBtn?: boolean;
@@ -433,6 +435,7 @@ export const defaultSettings = Object.freeze({
   aiChatDisabledTools: [] as string[],
   aiChatStyle: "open" as const,
   aiWebSearchEnabled: true,
+  aiVaultRetrieveEnabled: true,
   aiSummaryEnabled: true,
   aiSubtasksEnabled: true,
   aiScheduleActionsEnabled: true,
@@ -3347,6 +3350,12 @@ export class CalendarSettingsTab extends PluginSettingTab {
       });
 
     this.addCompactToggle(container, "aiChatToolsEnabled", "chatTools", "chatToolsDesc");
+    this.addCompactToggle(
+      container,
+      "aiVaultRetrieveEnabled",
+      "vaultRetrieve",
+      "vaultRetrieveDesc",
+    );
   }
 
   /** Small helper: toggle with short label, one-line desc. */
@@ -3356,6 +3365,7 @@ export class CalendarSettingsTab extends PluginSettingTab {
       | "aiExtractEnabled"
       | "aiChatEnabled"
       | "aiChatToolsEnabled"
+      | "aiVaultRetrieveEnabled"
       | "aiSubtasksEnabled"
       | "aiWorkoutEnabled"
       | "aiQuickAddEnabled"

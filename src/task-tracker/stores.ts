@@ -39,8 +39,162 @@ function autoCleanupCompleted(): void {
   const toRemove = completed.slice(0, completed.length - threshold);
   const removeIds = new Set(toRemove.map((t) => t.id));
 
+  // Tombstone recurring slots first — otherwise generateMonthly recreates them on next load.
+  for (const t of toRemove) {
+    tombstoneIfOccurrence(allTasks, t);
+  }
+
   tasks.update((current) => current.filter((t) => !removeIds.has(t.id)));
   debouncedSave();
+}
+
+/** Occurrence date (YYYY-MM-DD) of a dated task, or "". */
+function occurrenceDateOf(task: ITask): string {
+  const m = /^day-(\d{4}-\d{2}-\d{2})/.exec(task.dateUID || "");
+  return m ? m[1] : "";
+}
+
+/**
+ * Series root id. `parentTaskId` historically pointed either at the root or at
+ * the previous instance (chain) — always resolve through the chain.
+ */
+export function seriesRootId(all: ITask[], task: ITask): string {
+  let cur = task;
+  const seen = new Set<string>();
+  while (cur.isRecurringInstance && cur.parentTaskId && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    const parent = all.find((t) => t.id === cur.parentTaskId);
+    if (!parent) break;
+    cur = parent;
+  }
+  return cur.id;
+}
+
+/** Calendar date (YYYY-MM-DD) from a dateUID — formats differ (bare vs ISO suffix). */
+function datePartOf(dateUID: string): string {
+  const m = /^day-(\d{4}-\d{2}-\d{2})/.exec(dateUID || "");
+  return m ? m[1] : dateUID || "";
+}
+
+/** True when some member of the series already occupies that calendar date. */
+function seriesHasDate(
+  all: ITask[],
+  rootId: string,
+  dateUID: string,
+  title: string,
+): boolean {
+  const date = datePartOf(dateUID);
+  return all.some((t) => {
+    if (datePartOf(t.dateUID) !== date) return false;
+    if (seriesRootId(all, t) === rootId) return true;
+    // Orphaned legacy instances (parentTaskId chain broken) still occupy the slot.
+    return t.isRecurringInstance && t.title === title;
+  });
+}
+
+/**
+ * If `task` is a recurring occurrence, mark its date deleted on the series root
+ * so generators never recreate it. Used by every removal path (manual delete,
+ * auto-cleanup, clear-completed).
+ */
+function tombstoneIfOccurrence(all: ITask[], task: ITask): void {
+  if (!task.isRecurringInstance) return;
+  const date = occurrenceDateOf(task);
+  if (!date) return;
+  const rootId = seriesRootId(all, task);
+  if (!rootId || rootId === task.id) return;
+  tombstoneOccurrenceDate(rootId, date);
+}
+
+/**
+ * Repair legacy series data on load:
+ * - rewrite chained `parentTaskId` so every instance points at the series root
+ * - drop duplicate (series, dateUID) occurrences left by older generators
+ */
+export function normalizeRecurringSeries(list: ITask[]): { tasks: ITask[]; changed: boolean } {
+  const byId = new Map(list.map((t) => [t.id, t]));
+
+  const rootIdOf = (task: ITask): string => {
+    let cur = task;
+    const seen = new Set<string>();
+    while (cur.isRecurringInstance && cur.parentTaskId && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      const parent = byId.get(cur.parentTaskId);
+      if (!parent) break;
+      cur = parent;
+    }
+    return cur.id;
+  };
+
+  let changed = false;
+  const pointed = list.map((t) => {
+    if (!t.isRecurringInstance) return t;
+    let rid = rootIdOf(t);
+    // Orphan (parent id gone): re-attach to a same-title series root if any.
+    if (rid === t.id) {
+      const guess = list.find(
+        (c) => !c.isRecurringInstance && !!c.recurrence && c.title === t.title && c.id !== t.id,
+      );
+      if (guess) {
+        rid = guess.id;
+        changed = true;
+        return { ...t, parentTaskId: rid };
+      }
+      return t;
+    }
+    if (t.parentTaskId === rid) return t;
+    changed = true;
+    return { ...t, parentTaskId: rid };
+  });
+
+  // Pointed list may have new parent links — rebuild root lookup for dedupe.
+  const byId2 = new Map(pointed.map((t) => [t.id, t]));
+  const rootIdOf2 = (task: ITask): string => {
+    let cur = task;
+    const seen = new Set<string>();
+    while (cur.isRecurringInstance && cur.parentTaskId && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      const parent = byId2.get(cur.parentTaskId);
+      if (!parent) break;
+      cur = parent;
+    }
+    return cur.id;
+  };
+
+  // Prefer keeping the series root for its date; among instances prefer completed
+  // (cleanup may have left a twin) then the oldest createdAt.
+  const rank = (t: ITask, rootId: string): number => {
+    if (t.id === rootId) return 0;
+    if (t.completed || t.status === "done") return 1;
+    if (t.status === "progress") return 2;
+    return 3;
+  };
+
+  const keptByKey = new Map<string, ITask>();
+  const order: ITask[] = [];
+  for (const t of pointed) {
+    const rootId = t.isRecurringInstance ? rootIdOf2(t) : t.id;
+    const key = t.isRecurringInstance ? `${rootId}|${datePartOf(t.dateUID)}` : `id|${t.id}`;
+    const prev = keptByKey.get(key);
+    if (!prev) {
+      keptByKey.set(key, t);
+      order.push(t);
+      continue;
+    }
+    changed = true;
+    const prevRank = rank(prev, rootId);
+    const nextRank = rank(t, rootId);
+    const preferNew =
+      nextRank < prevRank ||
+      (nextRank === prevRank && t.createdAt < prev.createdAt);
+    if (preferNew) {
+      keptByKey.set(key, t);
+      const idx = order.indexOf(prev);
+      if (idx >= 0) order[idx] = t;
+    }
+  }
+
+  return { tasks: changed ? order : list, changed };
 }
 
 export const tasks = writable<ITask[]>([]);
@@ -120,6 +274,9 @@ export function carryOverOverdueTasks(): void {
   const updated = allTasks.map((task) => {
     // Only carry over "todo" tasks (not done, progress, or paused)
     if (task.status !== "todo") return task;
+    // Recurring series members keep their slot: moving dateUID makes the
+    // generator treat the original day as empty and recreate it on reload.
+    if (task.recurrence || task.isRecurringInstance) return task;
     // Skip if already on today
     if (task.dateUID === todayUID) return task;
 
@@ -151,7 +308,8 @@ export async function initTaskStores(plugin: CalendarPlugin): Promise<void> {
 
   async function doLoad(): Promise<void> {
     const data = await loadTaskData(plugin);
-    tasks.set(data.tasks);
+    const normalized = normalizeRecurringSeries(data.tasks);
+    tasks.set(normalized.tasks);
     projects.set(data.projects);
     timeLogs.set(data.timeLogs || []);
     checklists.set(data.checklists || []);
@@ -160,12 +318,12 @@ export async function initTaskStores(plugin: CalendarPlugin): Promise<void> {
 
     // Only run cleanup if we actually loaded data (prevents overwriting vault with empty arrays
     // if vault wasn't ready yet during load)
-    if (data.tasks.length > 0) {
+    if (normalized.tasks.length > 0) {
       autoCleanupCompleted();
     }
 
     // Auto-resume timers for tasks that were in "progress" when Obsidian closed
-    const inProgress = data.tasks.filter(
+    const inProgress = normalized.tasks.filter(
       (t) => t.status === "progress" && t.timerStartedAt
     );
     for (const task of inProgress) {
@@ -199,17 +357,18 @@ export async function initTaskStores(plugin: CalendarPlugin): Promise<void> {
 
 export function reloadTaskStores(plugin: CalendarPlugin): void {
   void loadTaskData(plugin).then((data) => {
-    tasks.set(data.tasks);
+    const normalized = normalizeRecurringSeries(data.tasks);
+    tasks.set(normalized.tasks);
     projects.set(data.projects);
     timeLogs.set(data.timeLogs || []);
     checklists.set(data.checklists || []);
     kanbanBoards.set(migrateBoardsToProjects(data.kanbanBoards || []));
-    if (data.tasks.length > 0) {
+    if (normalized.tasks.length > 0) {
       autoCleanupCompleted();
     }
 
     // Auto-resume timers for tasks in "progress" that don't have an active timer yet
-    const inProgress = data.tasks.filter(
+    const inProgress = normalized.tasks.filter(
       (t) => t.status === "progress" && t.timerStartedAt
     );
     for (const task of inProgress) {
@@ -295,17 +454,19 @@ export function updateRecurringSeries(parentId: string, changes: Partial<ITask>)
   }
 
   const now = Date.now();
-  tasks.update((current) =>
-    current.map((t) => {
+  tasks.update((current) => {
+    const parent = current.find((t) => t.id === parentId);
+    const rootId = parent ? seriesRootId(current, parent) : parentId;
+    return current.map((t) => {
       if (t.id === parentId) {
         return { ...t, ...changes, updatedAt: now };
       }
-      if (t.isRecurringInstance && t.parentTaskId === parentId) {
+      if (t.isRecurringInstance && seriesRootId(current, t) === rootId) {
         return { ...t, ...sharedChanges, updatedAt: now };
       }
       return t;
-    })
-  );
+    });
+  });
   debouncedSave();
 }
 
@@ -496,6 +657,11 @@ export function setTaskKanbanColumn(taskId: string, columnId: string | null): vo
 
 export function removeTask(id: string): void {
   stopTimer(id);
+  const all = get(tasks);
+  const task = all.find((t) => t.id === id);
+  // Always tombstone removed occurrences — otherwise the monthly generator
+  // recreates the slot on the next Obsidian load.
+  if (task) tombstoneIfOccurrence(all, task);
   tasks.update((current) => current.filter((t) => t.id !== id));
   // Deletions save immediately: the 300ms debounce meant quitting Obsidian right
   // after a delete lost it, and the task "came back" on the next start.
@@ -661,10 +827,11 @@ export function createNextRecurringInstance(taskId: string): void {
 
   const newDateUID = getDateUID(nextDate, "day");
 
-  const existingTask = allTasks.find(
-    (t) => t.title === task.title && t.dateUID === newDateUID && t.parentTaskId === task.id
-  );
-  if (existingTask) return;
+  // One occurrence per (series, date) — chained parentTaskId from older
+  // versions must not cause a second copy after reload.
+  const currentTasks = get(tasks);
+  const rootId = seriesRootId(currentTasks, task);
+  if (seriesHasDate(currentTasks, rootId, newDateUID, task.title)) return;
 
   const created = addTask({
     title: task.title,
@@ -682,7 +849,7 @@ export function createNextRecurringInstance(taskId: string): void {
     estimatedTime: task.estimatedTime,
     totalWorkTime: 0,
     isRecurringInstance: true,
-    parentTaskId: task.id,
+    parentTaskId: rootId,
     isWorkTask: task.isWorkTask,
     paymentType: task.paymentType,
     rate: task.rate,
@@ -775,42 +942,44 @@ export function generateMonthlyRecurringTasks(taskId: string): void {
 
     const newDateUID = getDateUID(nextDate, "day");
 
-    // Проверяем, нет ли уже такой задачи
-    const existing = allTasks.find(
-      (t) => t.title === task.title && t.dateUID === newDateUID && t.parentTaskId === task.id
-    );
-
-    if (!existing) {
-      addTask({
-        title: task.title,
-        description: task.description,
-        completed: false,
-        status: "todo",
-        dateUID: newDateUID,
-        projectId: task.projectId,
-        boundNotePath: task.boundNotePath ?? null,
-        priority: task.priority,
-        sortOrder: 0,
-        recurrence: task.recurrence,
-        scheduledTime: task.scheduledTime,
-        endTime: task.endTime,
-        estimatedTime: task.estimatedTime,
-        totalWorkTime: 0,
-        isRecurringInstance: true,
-        parentTaskId: task.id,
-        isWorkTask: task.isWorkTask,
-        paymentType: task.paymentType,
-        rate: task.rate,
-        overtimeStart: task.overtimeStart,
-        overtimeMultiplier: task.overtimeMultiplier,
-        deadline: task.deadline,
-        deadlineTime: task.deadlineTime,
-        kind: task.kind,
-        workoutLocation: task.workoutLocation,
-        workoutDayKey: task.workoutDayKey,
-      });
-      created++;
+    // Проверяем, нет ли уже такой задачи в этой серии (root или instance).
+    // Свежий снимок — предыдущие addTask в этом цикле уже в store.
+    const currentTasks = get(tasks);
+    const rootId = seriesRootId(currentTasks, task);
+    if (seriesHasDate(currentTasks, rootId, newDateUID, task.title)) {
+      currentDate = nextDate;
+      continue;
     }
+
+    addTask({
+      title: task.title,
+      description: task.description,
+      completed: false,
+      status: "todo",
+      dateUID: newDateUID,
+      projectId: task.projectId,
+      boundNotePath: task.boundNotePath ?? null,
+      priority: task.priority,
+      sortOrder: 0,
+      recurrence: task.recurrence,
+      scheduledTime: task.scheduledTime,
+      endTime: task.endTime,
+      estimatedTime: task.estimatedTime,
+      totalWorkTime: 0,
+      isRecurringInstance: true,
+      parentTaskId: rootId,
+      isWorkTask: task.isWorkTask,
+      paymentType: task.paymentType,
+      rate: task.rate,
+      overtimeStart: task.overtimeStart,
+      overtimeMultiplier: task.overtimeMultiplier,
+      deadline: task.deadline,
+      deadlineTime: task.deadlineTime,
+      kind: task.kind,
+      workoutLocation: task.workoutLocation,
+      workoutDayKey: task.workoutDayKey,
+    });
+    created++;
 
     currentDate = nextDate;
   }

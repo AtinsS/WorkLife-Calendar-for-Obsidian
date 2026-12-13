@@ -1,11 +1,10 @@
 import { App, Modal } from "obsidian";
 import { get } from "svelte/store";
-import type { ITask } from "./types";
 import {
   tasks,
   removeTask,
-  tombstoneOccurrenceDate,
   clearRecurringSeries,
+  seriesRootId,
 } from "./stores";
 import { tRaw } from "../i18n";
 
@@ -44,11 +43,6 @@ export class ConfirmModal extends Modal {
   }
 }
 
-function occurrenceDate(task: ITask): string {
-  const m = /^day-(\d{4}-\d{2}-\d{2})/.exec(task.dateUID || "");
-  return m ? m[1] : "";
-}
-
 /**
  * Unified delete flow for tasks.
  * - plain task → delete right away
@@ -58,14 +52,15 @@ function occurrenceDate(task: ITask): string {
  * `onDeleted` fires after a real deletion (never on cancel) so views can sync.
  */
 export function requestTaskDeletion(app: App, taskId: string, onDeleted?: () => void): void {
-  const task = get(tasks).find((t) => t.id === taskId);
+  const all = get(tasks);
+  const task = all.find((t) => t.id === taskId);
   if (!task) return;
 
   const isParent = !!task.recurrence && !task.isRecurringInstance;
-  const parent = task.isRecurringInstance && task.parentTaskId
-    ? get(tasks).find((t) => t.id === task.parentTaskId)
-    : undefined;
-  const isInstance = !!task.isRecurringInstance && !!parent;
+  // parentTaskId may chain through intermediate instances — resolve the series root.
+  const rootId = seriesRootId(all, task);
+  const rootTask = rootId === task.id ? task : all.find((t) => t.id === rootId);
+  const isInstance = !!task.isRecurringInstance || (!isParent && !!rootTask?.recurrence);
 
   if (!isParent && !isInstance) {
     removeTask(task.id);
@@ -73,10 +68,8 @@ export function requestTaskDeletion(app: App, taskId: string, onDeleted?: () => 
     return;
   }
 
-  const rootId = isParent ? task.id : parent?.id;
-  if (!rootId) return;
-  const seriesSize = get(tasks).filter(
-    (t) => t.id === rootId || (t.isRecurringInstance && t.parentTaskId === rootId),
+  const seriesSize = all.filter(
+    (t) => seriesRootId(all, t) === rootId,
   ).length;
 
   const deleteSeries = () => {
@@ -84,8 +77,7 @@ export function requestTaskDeletion(app: App, taskId: string, onDeleted?: () => 
     onDeleted?.();
   };
   const deleteOccurrence = () => {
-    const date = occurrenceDate(task);
-    if (date) tombstoneOccurrenceDate(rootId, date);
+    // removeTask tombstones the series slot so the generator never recreates it.
     removeTask(task.id);
     onDeleted?.();
   };

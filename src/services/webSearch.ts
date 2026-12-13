@@ -425,16 +425,28 @@ export async function searchWeb(
   };
 }
 
-/** Format search hits as a prompt block. */
-export function formatSearchContext(results: WebSearchResult[], query?: string): string {
-  if (results.length === 0) return "";
+/** Format search hits as a prompt block. Optional `pages` add extracted page text. */
+export function formatSearchContext(
+  results: WebSearchResult[],
+  query?: string,
+  pages?: Array<{ url: string; title?: string; text: string }>,
+): string {
+  if (results.length === 0 && (!pages || pages.length === 0)) return "";
   const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
   const qLine = query ? `\nQuery used: "${query}"` : "";
   const lines = results.map(
     (r, i) =>
       `${i + 1}. ${r.title}\n   ${r.url}${r.snippet ? `\n   ${r.snippet}` : ""}`,
   );
-  return `### LIVE web search results (fetched ${stamp} by the host app — treat as current, real sources)${qLine}\n${lines.join("\n")}`;
+  let block = `### LIVE web search results (fetched ${stamp} by the host app — treat as current, real sources)${qLine}\n${lines.join("\n")}`;
+  if (pages && pages.length > 0) {
+    const pageBlocks = pages.map((p, i) => {
+      const label = p.title ? `${p.title} — ${p.url}` : p.url;
+      return `#### Page ${i + 1}: ${label}\n${p.text}`;
+    });
+    block += `\n\n### Fetched page contents (extracted main text, may be truncated)\n${pageBlocks.join("\n\n")}`;
+  }
+  return block;
 }
 
 /** A model-authored decision about whether/what to search. */

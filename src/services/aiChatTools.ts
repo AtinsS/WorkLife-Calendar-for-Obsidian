@@ -40,11 +40,13 @@ import {
 import type { AiToolCall, AiToolDefinition } from "./aiProvider";
 import { extractDateFromUID, fmtDate, setDateUID } from "./aiScheduleOps";
 import { normalizeAiDate, normalizeAiMinutes, normalizeAiTime } from "./aiQuickAdd";
+import { searchWeb, formatSearchContext } from "./webSearch";
+import { fetchPageText, isFetchablePageUrl } from "./pageFetch";
+import { formatRankedHits, rankNotes, rankPassages, formatPassageHits } from "./vaultSearch";
 
 const MAX_TOOL_OUTPUT = 6000;
 const MAX_NOTE_CHARS = 4000;
 const MAX_SEARCH_RESULTS = 10;
-const MAX_CONTENT_SCANNED = 150;
 const MAX_EXTRACT_CREATE = 20;
 const MAX_SUBTASKS = 12;
 
@@ -432,7 +434,7 @@ export const CHAT_TOOLS: AiToolDefinition[] = [
   {
     name: "search_notes",
     description:
-      "Search the user's markdown notes by name (and content for short vaults). Returns matching note paths. Follow up with read_note to get the content.",
+      "Ranked search of the user's markdown notes. Scores title, headings and body (exact phrase > terms), returns best-first with section snippets. Follow up with read_note on a path for the full content.",
     parameters: {
       type: "object",
       properties: {
@@ -488,7 +490,7 @@ export const CHAT_TOOLS: AiToolDefinition[] = [
   {
     name: "edit_note",
     description:
-      "Edit an existing markdown note. mode=replace overwrites the body (frontmatter kept unless overwritten separately), append/prepend add at end/start of body, mode=section replaces the body under a markdown heading until the next heading of same-or-higher level. Use read_note first when you need to preserve structure.",
+      "Edit an existing markdown note. mode=replace overwrites the body (frontmatter kept unless overwritten separately), append/prepend add at end/start of body, mode=section replaces the body under a markdown heading until the next heading of same-or-higher level (creates the heading at the end if missing). Use read_note first when you need to preserve structure.",
     parameters: {
       type: "object",
       properties: {
@@ -671,7 +673,7 @@ export const CHAT_TOOLS: AiToolDefinition[] = [
   {
     name: "search_content",
     description:
-      "Search note bodies (not just names) with optional regex and heading filter. Returns matching paths with line snippets. Stronger than search_notes for exact text hunting.",
+      "Ranked search inside note bodies with optional regex and heading filter. Returns best-first matches with the section heading and a short snippet (score in [brackets]). Stronger than search_notes for exact text hunting.",
     parameters: {
       type: "object",
       properties: {
@@ -685,7 +687,7 @@ export const CHAT_TOOLS: AiToolDefinition[] = [
         limit: { type: "number", description: "Max matches, default 15" },
         contextChars: {
           type: "number",
-          description: "Snippet length around the match, default 120",
+          description: "Snippet length around the match, default 160",
         },
       },
       required: ["query"],
@@ -787,6 +789,44 @@ export const CHAT_TOOLS: AiToolDefinition[] = [
       required: ["action"],
     },
   },
+  {
+    name: "web_search",
+    description:
+      "Search the live web (DuckDuckGo/Wikipedia via the plugin — the model has no internet of its own). Use for current events, prices, versions, docs, external products. Returns titled snippets with URLs. Follow up with fetch_page to read a promising source in full. Skip for the user's own notes/tasks.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Search query — 2–8 keywords in the user's language",
+        },
+        maxResults: {
+          type: "number",
+          description: "Max hits to return, default 5 (clamped 1–10)",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "fetch_page",
+    description:
+      "Download a web page and return its readable main text (chrome/menus stripped). Use after web_search when snippets are not enough — open 1–2 of the most relevant URLs. Content is truncated; call again with a higher maxChars if needed.",
+    parameters: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "Full http(s) URL from web_search or the user",
+        },
+        maxChars: {
+          type: "number",
+          description: "Max characters of extracted text, default 6000 (clamped 200–20000)",
+        },
+      },
+      required: ["url"],
+    },
+  },
 ];
 
 /** UI grouping for the chat tools modal — not shown as one flat list. */
@@ -853,6 +893,11 @@ export const CHAT_TOOL_GROUPS: ChatToolGroup[] = [
       "search_content",
       "vault_stats",
     ],
+  },
+  {
+    id: "web",
+    labelKey: "toolsGroupWeb",
+    tools: ["web_search", "fetch_page"],
   },
 ];
 
@@ -1362,50 +1407,84 @@ async function createWorkoutPlanTool(args: Record<string, unknown>): Promise<Cha
 }
 
 // ---------------------------------------------------------------------------
+// Web tools
+// ---------------------------------------------------------------------------
+
+async function webSearchTool(args: Record<string, unknown>, signal?: AbortSignal): Promise<ChatToolResult> {
+  const query = str(args.query);
+  if (!query) return { output: "Error: query is required" };
+  const maxResults = Math.max(1, Math.min(10, num(args.maxResults) ?? 5));
+  try {
+    const resp = await searchWeb(query, maxResults, signal);
+    if (!resp.ok || resp.results.length === 0) {
+      return {
+        output: `No web results for "${query}".${resp.error ? ` (${resp.error})` : ""} Answer from general knowledge and say live sources were unavailable.`,
+      };
+    }
+    return {
+      output: formatSearchContext(resp.results, query),
+      notice: `${tRaw("ai.askQa.webSearch")}: ${resp.results.length}`,
+    };
+  } catch (e) {
+    return { output: `Error searching the web: ${errMsg(e)}` };
+  }
+}
+
+async function fetchPageTool(args: Record<string, unknown>, signal?: AbortSignal): Promise<ChatToolResult> {
+  const url = str(args.url);
+  if (!url) return { output: "Error: url is required" };
+  if (!isFetchablePageUrl(url)) {
+    return { output: `Error: unsupported URL "${url}" (only http/https pages, not files)` };
+  }
+  const maxChars = Math.max(200, Math.min(20000, num(args.maxChars) ?? 6000));
+  try {
+    const page = await fetchPageText(url, { maxChars, signal });
+    if (!page.ok) {
+      return { output: `Error fetching ${url}: ${page.error || "no readable text"}` };
+    }
+    const title = page.title ? ` — ${page.title}` : "";
+    return {
+      output: truncate(`### ${url}${title}\n${page.text}`),
+      notice: tRaw("ai.tools.pageFetched", { title: page.title || url }),
+    };
+  } catch (e) {
+    return { output: `Error fetching ${url}: ${errMsg(e)}` };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Notes tools
 // ---------------------------------------------------------------------------
 
 async function searchNotesTool(app: App, args: Record<string, unknown>): Promise<ChatToolResult> {
-  const query = str(args.query).toLowerCase();
+  const query = str(args.query);
   if (!query) return { output: "Error: query is required" };
   const folder = str(args.folder).replace(/^\/+|\/+$/g, "").toLowerCase();
   const limit = Math.max(1, Math.min(50, num(args.limit) ?? MAX_SEARCH_RESULTS));
 
   let files = app.vault.getMarkdownFiles();
   if (folder) {
-    files = files.filter((f) => f.path.toLowerCase().startsWith(`${folder}/`));
+    files = files.filter(
+      (f) => f.path.toLowerCase().startsWith(`${folder}/`) || f.path.toLowerCase() === folder,
+    );
   }
-  const byName = files.filter((f) => f.basename.toLowerCase().includes(query));
-  const results: typeof byName = [];
-  const seen = new Set<string>();
-  for (const f of byName.slice(0, limit)) {
-    seen.add(f.path);
-    results.push(f);
-  }
-  // Content scan only on smaller vaults — reading hundreds of notes is slow.
-  if (results.length < limit && files.length <= MAX_CONTENT_SCANNED) {
-    const recent = files
-      .slice()
-      .sort((a, b) => b.stat.mtime - a.stat.mtime)
-      .slice(0, MAX_CONTENT_SCANNED);
-    for (const f of recent) {
-      if (results.length >= limit) break;
-      if (seen.has(f.path)) continue;
-      try {
-        const text = (await app.vault.cachedRead(f)).toLowerCase();
-        if (text.includes(query)) {
-          seen.add(f.path);
-          results.push(f);
-        }
-      } catch {
-        /* skip unreadable */
-      }
-    }
-  }
-  if (results.length === 0) return { output: `No notes match "${query}".` };
-  return {
-    output: [`Notes matching "${query}":`, ...results.map((f) => `- ${f.path}`)].join("\n"),
-  };
+
+  const hits = await rankNotes(
+    files.map((f) => ({ path: f.path, basename: f.basename, mtime: f.stat?.mtime })),
+    (f) => {
+      const file = files.find((x) => x.path === f.path);
+      return file ? app.vault.cachedRead(file) : Promise.resolve("");
+    },
+    {
+      query,
+      limit,
+      maxFiles: Math.min(600, Math.max(80, files.length)),
+      contextChars: 180,
+      contextLines: 1,
+    },
+  );
+
+  return { output: truncate(formatRankedHits(query, hits, "notes")) };
 }
 
 function findNote(app: App, raw: string): TFileClass | null {
@@ -1624,18 +1703,40 @@ function joinFrontmatterBody(fm: Record<string, unknown>, body: string): string 
 }
 
 /** Replace body under `heading` (exclusive) until next heading of same-or-higher level. */
+function normalizeHeadingKey(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Replace the body under a markdown heading (until the next heading of the
+ * same-or-higher level). Returns null when the heading is absent — callers
+ * may create the section instead of failing.
+ */
 function replaceHeadingSection(body: string, heading: string, newContent: string): string | null {
-  const target = heading.trim().toLowerCase();
+  const target = normalizeHeadingKey(heading);
   if (!target) return null;
   const lines = body.split(/\r?\n/);
   let start = -1;
   let startLevel = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(/^(#{1,6})\s+(.*)$/);
-    if (!m) continue;
-    if (m[2].trim().toLowerCase() === target) {
-      start = i;
-      startLevel = m[1].length;
+  // Pass 1: exact (normalized) title. Pass 2: unique substring —
+  // "План по кварталам" matches "📅 План по кварталам (Q1–Q4)".
+  for (const pass of ["exact", "fuzzy"] as const) {
+    const hits: Array<{ i: number; level: number }> = [];
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^(#{1,6})\s+(.*)$/);
+      if (!m) continue;
+      const key = normalizeHeadingKey(m[2]);
+      const ok =
+        pass === "exact" ? key === target : key.includes(target) || target.includes(key);
+      if (ok) hits.push({ i, level: m[1].length });
+    }
+    if (hits.length === 1) {
+      start = hits[0].i;
+      startLevel = hits[0].level;
       break;
     }
   }
@@ -1651,6 +1752,16 @@ function replaceHeadingSection(body: string, heading: string, newContent: string
   const replacement = newContent.replace(/^\n+|\n+$/g, "");
   const next = [...lines.slice(0, start + 1), ...(replacement ? replacement.split(/\r?\n/) : []), ...lines.slice(end)];
   return next.join("\n");
+}
+
+/** Append a missing `## heading` section at the end of the body. */
+function appendHeadingSection(body: string, heading: string, newContent: string): string {
+  const title = heading.trim().replace(/^#+\s*/, "");
+  const levelMatch = /^(#{1,6})\s+/.exec(heading.trim());
+  const level = levelMatch ? levelMatch[1] : "##";
+  const block = `${level} ${title}\n\n${newContent.replace(/^\n+|\n+$/g, "")}`.trimEnd();
+  const base = body.replace(/\s+$/, "");
+  return base ? `${base}\n\n${block}\n` : `${block}\n`;
 }
 
 async function editNoteTool(app: App, args: Record<string, unknown>): Promise<ChatToolResult> {
@@ -1685,9 +1796,12 @@ async function editNoteTool(app: App, args: Record<string, unknown>): Promise<Ch
       if (!heading) return { output: "Error: heading is required for mode=section" };
       const replaced = replaceHeadingSection(parsed.body, heading, content);
       if (replaced === null) {
-        return { output: `Error: heading "${heading}" not found in ${file.path}` };
+        // Heading missing (fresh note / typo) — create the section instead of
+        // failing the turn after create_note. Matches headings ignoring emoji.
+        next = joinFrontmatterBody(parsed.fm, appendHeadingSection(parsed.body, heading, content));
+      } else {
+        next = joinFrontmatterBody(parsed.fm, replaced);
       }
-      next = joinFrontmatterBody(parsed.fm, replaced);
     } else {
       return { output: `Error: unknown mode "${mode}"` };
     }
@@ -2221,15 +2335,17 @@ async function searchContentTool(app: App, args: Record<string, unknown>): Promi
   const queryRaw = str(args.query);
   if (!queryRaw) return { output: "Error: query is required" };
   const useRegex = args.regex === true;
-  let re: RegExp;
-  try {
-    re = useRegex ? new RegExp(queryRaw, "i") : new RegExp(queryRaw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-  } catch (e) {
-    return { output: `Error: invalid regex — ${errMsg(e)}` };
+  let re: RegExp | undefined;
+  if (useRegex) {
+    try {
+      re = new RegExp(queryRaw, "i");
+    } catch (e) {
+      return { output: `Error: invalid regex — ${errMsg(e)}` };
+    }
   }
   const folder = str(args.folder).replace(/^\/+|\/+$/g, "").toLowerCase();
   const limit = Math.max(1, Math.min(50, num(args.limit) ?? 15));
-  const contextChars = Math.max(20, Math.min(400, num(args.contextChars) ?? 120));
+  const contextChars = Math.max(40, Math.min(400, num(args.contextChars) ?? 160));
   const headingFilter = str(args.heading).toLowerCase();
 
   const files = app.vault.getMarkdownFiles().filter((f) => {
@@ -2237,57 +2353,31 @@ async function searchContentTool(app: App, args: Record<string, unknown>): Promi
     return f.path.toLowerCase().startsWith(`${folder}/`) || f.path.toLowerCase() === folder;
   });
 
-  interface Hit {
-    path: string;
-    line: number;
-    snippet: string;
-  }
-  const hits: Hit[] = [];
-  for (const f of files) {
-    if (hits.length >= limit) break;
-    let text: string;
-    try {
-      text = await app.vault.cachedRead(f);
-    } catch {
-      continue;
-    }
-    const lines = text.split(/\r?\n/);
-    // Track current heading for the filter.
-    let currentHeading = "";
-    let inFence = false;
-    for (let i = 0; i < lines.length; i++) {
-      if (hits.length >= limit) break;
-      const fence = lines[i].match(/^\s*(```|~~~)/);
-      if (fence) {
-        inFence = !inFence;
-        continue;
-      }
-      if (inFence) continue;
-      const h = lines[i].match(/^(#{1,6})\s+(.*)$/);
-      if (h) currentHeading = h[2].trim().toLowerCase();
-      if (headingFilter && !currentHeading.includes(headingFilter)) continue;
-      if (!re.test(lines[i])) continue;
-      const raw = lines[i];
-      const match = re.exec(raw);
-      const idx = match ? match.index : 0;
-      const start = Math.max(0, idx - Math.floor(contextChars / 2));
-      const snippet = raw.slice(start, start + contextChars).trim();
-      hits.push({ path: f.path, line: i + 1, snippet });
-    }
-  }
+  const hits = await rankPassages(
+    files.map((f) => ({ path: f.path, basename: f.basename, mtime: f.stat?.mtime })),
+    (f) => {
+      const file = files.find((x) => x.path === f.path);
+      return file ? app.vault.cachedRead(file) : Promise.resolve("");
+    },
+    {
+      query: queryRaw,
+      regex: re,
+      headingFilter: headingFilter || undefined,
+      limit,
+      maxFiles: Math.min(800, Math.max(80, files.length)),
+      contextChars,
+      contextLines: 1,
+    },
+  );
 
   if (hits.length === 0) {
     return {
       output: `No content matches for "${queryRaw}"${headingFilter ? ` under headings like "${headingFilter}"` : ""}.`,
     };
   }
+
   return {
-    output: truncate(
-      [
-        `Content matches for "${queryRaw}" (${hits.length}${hits.length >= limit ? "+" : ""}):`,
-        ...hits.map((h) => `- ${h.path}:${h.line}  ${h.snippet}`),
-      ].join("\n"),
-    ),
+    output: truncate(formatPassageHits(queryRaw, hits)),
   };
 }
 
@@ -3021,6 +3111,10 @@ export async function executeChatTool(app: App, call: AiToolCall): Promise<ChatT
         return await manageEventsTool(app, args);
       case "log_time":
         return logTimeTool(args);
+      case "web_search":
+        return await webSearchTool(args);
+      case "fetch_page":
+        return await fetchPageTool(args);
       default:
         return { output: `Error: unknown tool "${call.name}"` };
     }

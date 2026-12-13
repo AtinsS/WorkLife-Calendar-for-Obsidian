@@ -66,6 +66,8 @@ describe("CHAT_TOOLS", () => {
         "manage_checklist",
         "manage_events",
         "log_time",
+        "web_search",
+        "fetch_page",
       ]),
     );
     for (const t of CHAT_TOOLS) {
@@ -819,14 +821,18 @@ describe("executeChatTool / vault tools", () => {
     expect(out).toContain("intro");
   });
 
-  it("edit_note reports a missing heading", async () => {
-    const { app } = makeVaultApp({ "Plan.md": "# A\n" });
+  it("edit_note creates a missing section instead of failing", async () => {
+    const { app, files } = makeVaultApp({ "Plan.md": "# A\n" });
     const res = await executeChatTool(app, {
       id: "1",
       name: "edit_note",
       args: { path: "Plan", mode: "section", heading: "Nope", content: "x" },
     });
-    expect(res.output).toMatch(/heading/i);
+    expect(res.output).toContain("Edited note");
+    const out = files.get("Plan.md")!;
+    expect(out).toContain("## Nope");
+    expect(out).toContain("x");
+    expect(out).toContain("# A");
   });
 
   it("set_frontmatter updates and removes keys", async () => {
