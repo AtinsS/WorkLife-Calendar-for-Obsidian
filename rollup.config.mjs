@@ -26,7 +26,7 @@ export default {
     exports: "default",
     inlineDynamicImports: true,
   },
-  external: ["obsidian", "fs", "os", "path"],
+  external: ["obsidian", "fs", "os", "path", "child_process", "http", "https", "net", "crypto"],
   // Не печатаем TS-шум из node_modules
   onwarn(warning, warn) {
     const loc = String(warning.id || warning.loc?.file || "");

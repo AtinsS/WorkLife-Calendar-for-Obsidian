@@ -8,7 +8,7 @@ import {
   normalizePath,
 } from "obsidian";
 import { get } from "svelte/store";
-import { tRaw } from "../i18n";
+import { locale, tRaw } from "../i18n";
 import { settings } from "../ui/stores";
 import { resolveModel } from "./OllamaService";
 import {
@@ -26,6 +26,27 @@ import {
 import { filterEnabledTools } from "./aiChatTools";
 import { openChatPicker } from "./ChatPickerModal";
 import { openChatToolsModal } from "./ChatToolsModal";
+import {
+  classifySpeechError,
+  detectSpeechLang,
+  detectSpeechLangIso,
+  hasLocalStt,
+  isFatalSpeechErrorCode,
+  mergeSpeechText,
+  pickSttEngine,
+  sttBaseUrl,
+  startAudioRecording,
+  startBrowserSpeech,
+  toSttError,
+  transcribeWithWhisper,
+  type RecorderHandle,
+  type SpeechSession,
+  type SttErrorCode,
+  type SttPreference,
+} from "./speechToText";
+import { transcribeWithWasm } from "./wasmWhisper";
+import { transcribeWithVosk } from "./voskStt";
+import { ensureSttServerRunning } from "./sttServer";
 import {
   analyzeModelInternetSupport,
   buildSearchPlanPrompt,
@@ -177,6 +198,12 @@ export class AiAskChat {
   private mentionQuery = "";
   private mentionIndex = 0;
   private mentionItems: TFile[] = [];
+  /** Voice input (browser speech or Whisper). */
+  private micBtn: HTMLButtonElement | null = null;
+  private speechSession: SpeechSession | null = null;
+  private speechRecorder: RecorderHandle | null = null;
+  private speechState: "idle" | "listening" | "recording" | "transcribing" = "idle";
+  private speechBaseText = "";
 
   constructor(
     app: App,
@@ -507,6 +534,22 @@ export class AiAskChat {
       this.showMentionPopup("");
     });
 
+    const voiceOn = (get(settings) as { voiceControlEnabled?: boolean }).voiceControlEnabled !== false;
+    if (voiceOn) {
+      this.micBtn = toolsRow.createEl("button", {
+        cls: "ai-ask-tools-btn ai-ask-mic",
+        text: "🎤",
+        attr: {
+          type: "button",
+          title: tRaw("ai.askQa.micBtn"),
+          "aria-label": tRaw("ai.askQa.micBtn"),
+        },
+      });
+      this.micBtn.addEventListener("click", () => {
+        void this.toggleSpeech();
+      });
+    }
+
     const toolsBtn = toolsRow.createEl("button", {
       cls: "ai-ask-tools-btn",
       text: tRaw("ai.askQa.toolsMenu"),
@@ -548,6 +591,7 @@ export class AiAskChat {
   }
 
   destroy(): void {
+    this.cancelSpeech(false);
     this.abort?.abort();
     this.abort = null;
     this.isRunning = false;
@@ -561,6 +605,7 @@ export class AiAskChat {
     this.inputEl = null;
     this.sendBtn = null;
     this.stopBtn = null;
+    this.micBtn = null;
     this.statusEl = null;
     this.streamBodyEl = null;
     this.styleRowEl = null;
@@ -668,6 +713,277 @@ export class AiAskChat {
     el.style.overflowY = el.scrollHeight > max ? "auto" : "hidden";
     if (this.sendBtn && !this.isRunning) {
       this.sendBtn.disabled = !el.value.trim();
+    }
+  }
+
+  // ── Voice input (browser speech / Whisper) ───────────────────────────────
+
+  private updateMicUi(): void {
+    const btn = this.micBtn;
+    if (!btn) return;
+    btn.classList.toggle("is-live", this.speechState === "listening" || this.speechState === "recording");
+    btn.classList.toggle("is-busy", this.speechState === "transcribing");
+    if (this.speechState === "idle") {
+      btn.textContent = "🎤";
+      btn.setAttribute("title", tRaw("ai.askQa.micBtn"));
+      btn.setAttribute("aria-label", tRaw("ai.askQa.micBtn"));
+      return;
+    }
+    btn.textContent = this.speechState === "transcribing" ? "…" : "⏹";
+    const label =
+      this.speechState === "transcribing"
+        ? tRaw("ai.askQa.micTranscribing")
+        : this.speechState === "recording"
+          ? tRaw("ai.askQa.micRecording")
+          : tRaw("ai.askQa.micListening");
+    btn.setAttribute("title", label);
+    btn.setAttribute("aria-label", label);
+  }
+
+  private setSpeechState(state: "idle" | "listening" | "recording" | "transcribing"): void {
+    this.speechState = state;
+    this.updateMicUi();
+    if (state === "listening") this.setStatus(tRaw("ai.askQa.micListening"), "busy");
+    else if (state === "recording") this.setStatus(tRaw("ai.askQa.micRecording"), "busy");
+    else if (state === "transcribing") this.setStatus(tRaw("ai.askQa.micTranscribing"), "busy");
+  }
+
+  private applySpeechFragment(text: string, replaceBase: boolean): void {
+    const el = this.inputEl;
+    if (!el) return;
+    const base = replaceBase ? this.speechBaseText : el.value;
+    el.value = mergeSpeechText(base, text);
+    this.autoGrowInput();
+  }
+
+  private cancelSpeech(notify = true): void {
+    this.speechSession?.cancel();
+    this.speechSession = null;
+    this.speechRecorder?.cancel();
+    this.speechRecorder = null;
+    if (this.speechState !== "idle") {
+      this.speechState = "idle";
+      this.updateMicUi();
+    }
+    if (notify) this.setStatus("", "idle");
+  }
+
+  private sttNotice(code: SttErrorCode, detail?: string): void {
+    const map: Record<string, string> = {
+      network: "ai.askQa.micErrNetwork",
+      "not-allowed": "ai.askQa.micErrDenied",
+      "service-not-allowed": "ai.askQa.micErrService",
+      "audio-capture": "ai.askQa.micErrNoMic",
+      "api-key": "ai.askQa.micErrApiKey",
+      empty: "ai.askQa.micTooShort",
+      "no-speech": "ai.askQa.micTooShort",
+      unsupported: "ai.askQa.micUnsupported",
+    };
+    const key = map[code] || "ai.askQa.micError";
+    new Notice(tRaw(key, { msg: detail || code }));
+  }
+
+  private async toggleSpeech(): Promise<void> {
+    if (this.speechState !== "idle") {
+      if (this.speechState === "listening") {
+        this.speechSession?.finish();
+      } else if (this.speechState === "recording") {
+        await this.finishRecording();
+      } else {
+        this.cancelSpeech();
+      }
+      return;
+    }
+
+    const opts = get(settings) as {
+      sttUrl?: string;
+      sttModel?: string;
+      sttApiKey?: string;
+      sttWasmEnabled?: boolean;
+      sttWasmModel?: string;
+      sttEngine?: SttPreference;
+    };
+    const local = hasLocalStt(opts);
+    const wasm = opts.sttWasmEnabled === true;
+    const engine = pickSttEngine({
+      preference: opts.sttEngine,
+      hasWasm: wasm,
+      hasLocalStt: local,
+    });
+    if (!engine) {
+      new Notice(tRaw("ai.askQa.micUnsupported"));
+      return;
+    }
+
+    this.speechBaseText = this.inputEl?.value ?? "";
+
+    if (engine === "browser") {
+      try {
+        this.speechSession = startBrowserSpeech({
+          lang: detectSpeechLang(get(locale)),
+          onPartial: (text) => this.applySpeechFragment(text, true),
+          onFinal: (text) => {
+            this.applySpeechFragment(text, true);
+            this.speechBaseText = this.inputEl?.value ?? "";
+          },
+          onError: (code) => {
+            this.speechSession = null;
+            const fatal = isFatalSpeechErrorCode(code);
+            // Web Speech dies with `network` in Electron — try WASM/local if available.
+            if (fatal && (wasm || local)) {
+              this.speechState = "idle";
+              void this.startLocalRecording();
+              return;
+            }
+            this.sttNotice(classifySpeechError(code), code);
+            this.cancelSpeech(false);
+            this.setStatus("", "idle");
+          },
+          onEnd: () => {
+            this.speechSession = null;
+            if (this.speechState === "listening") {
+              this.speechState = "idle";
+              this.updateMicUi();
+              this.setStatus("", "idle");
+              this.inputEl?.focus();
+            }
+          },
+        });
+        this.setSpeechState("listening");
+      } catch {
+        this.sttNotice("unsupported");
+        this.cancelSpeech();
+      }
+      return;
+    }
+
+    await this.startLocalRecording();
+  }
+
+  private async startLocalRecording(): Promise<void> {
+    try {
+      this.speechBaseText = this.speechBaseText || this.inputEl?.value || "";
+      this.speechRecorder = await startAudioRecording({ maxSeconds: 120 });
+      this.setSpeechState("recording");
+    } catch (e) {
+      const err = toSttError(e);
+      this.sttNotice(err.code, err.detail);
+      this.cancelSpeech(false);
+      this.setStatus("", "idle");
+    }
+  }
+
+  private async finishRecording(): Promise<void> {
+    const recorder = this.speechRecorder;
+    if (!recorder) return;
+    this.speechRecorder = null;
+    this.setSpeechState("transcribing");
+    try {
+      const blob = await recorder.stop();
+      if (!blob.size) {
+        this.sttNotice("empty");
+        this.cancelSpeech();
+        return;
+      }
+      const opts = get(settings) as {
+        sttUrl?: string;
+        sttModel?: string;
+        sttApiKey?: string;
+        voskEnabled?: boolean;
+        voskLang?: "ru" | "en";
+        voskModelPath?: string;
+        voskModelUrl?: string;
+        sttWasmEnabled?: boolean;
+        sttWasmModel?: string;
+      };
+      // Vosk (offline WASM) → local whisper-server → WASM Whisper.
+      let text = "";
+      let lastErr: string | undefined;
+
+      if (opts.voskEnabled !== false) {
+        try {
+          this.setStatus(tRaw("ai.askQa.micTranscribing"), "busy");
+          console.log("[stt] trying vosk…");
+          text = await transcribeWithVosk({
+            blob,
+            lang: opts.voskLang === "en" ? "en" : "ru",
+            modelPath: opts.voskModelPath || undefined,
+            modelUrl: opts.voskModelUrl || undefined,
+            onProgress: (status) => this.setStatus(status, "busy"),
+          });
+          console.log("[stt] vosk →", JSON.stringify(text?.slice?.(0, 80) ?? text));
+        } catch (e) {
+          lastErr = errorMessage(e);
+          console.log("[stt] vosk failed:", lastErr);
+          text = "";
+        }
+      }
+
+      if (!text) {
+        try {
+          console.log("[stt] trying whisper-server…");
+          // Auto-start local whisper if paths exist and the port is dead.
+          const sOpts = get(settings) as {
+            sttServerBin?: string;
+            sttServerModel?: string;
+            sttServerHost?: string;
+            sttServerPort?: number;
+          };
+          if ((sOpts.sttServerBin || "").trim() && (sOpts.sttServerModel || "").trim()) {
+            await ensureSttServerRunning({
+              bin: sOpts.sttServerBin,
+              model: sOpts.sttServerModel,
+              host: sOpts.sttServerHost || "127.0.0.1",
+              port: sOpts.sttServerPort || 8080,
+            });
+          }
+          text = await transcribeWithWhisper({
+            blob,
+            baseUrl: sttBaseUrl(opts),
+            apiKey: (opts.sttApiKey || "").trim() || undefined,
+            model: (opts.sttModel || "").trim() || "whisper-1",
+            langIso: detectSpeechLangIso(get(locale)),
+          });
+          console.log("[stt] whisper →", JSON.stringify(text?.slice?.(0, 80) ?? text));
+        } catch (e) {
+          lastErr = lastErr || errorMessage(e);
+          console.log("[stt] whisper failed:", errorMessage(e));
+          text = "";
+        }
+      }
+
+      if (!text && opts.sttWasmEnabled === true) {
+        try {
+          console.log("[stt] trying wasm whisper…");
+          text = await transcribeWithWasm({
+            blob,
+            model: opts.sttWasmModel || "Xenova/whisper-tiny",
+            langIso: detectSpeechLangIso(get(locale)),
+            onProgress: (status) => this.setStatus(status, "busy"),
+          });
+        } catch (e) {
+          lastErr = lastErr || errorMessage(e);
+          console.log("[stt] wasm failed:", errorMessage(e));
+          text = "";
+        }
+      }
+
+      if (!text) {
+        if (lastErr) throw new Error(lastErr);
+        this.sttNotice("empty");
+        this.cancelSpeech();
+        return;
+      }
+      this.applySpeechFragment(text, false);
+      this.speechState = "idle";
+      this.updateMicUi();
+      this.setStatus("", "idle");
+      this.inputEl?.focus();
+    } catch (e) {
+      const err = toSttError(e);
+      this.sttNotice(err.code, err.detail);
+      this.cancelSpeech(false);
+      this.setStatus("", "idle");
     }
   }
 

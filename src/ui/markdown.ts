@@ -3,6 +3,7 @@
  * Extracted from AIScheduleModal so finance / expense modals share the same look.
  */
 import { type App, normalizePath, TFile } from "obsidian";
+import { bindExternalLinks, openExternalUrl } from "./openExternalUrl";
 
 /** Parse inline markdown (bold/italic/code/link/strike) into a container. */
 export function renderInline(host: HTMLElement, text: string): void {
@@ -11,7 +12,27 @@ export function renderInline(host: HTMLElement, text: string): void {
   let last = 0;
   let m: RegExpExecArray | null;
   const pushText = (s: string) => {
-    if (s) host.append(document.createTextNode(s));
+    if (!s) return;
+    // Autolink bare http(s) URLs so they also open in Web Viewer.
+    const urlRe = /(https?:\/\/[^\s<>"')\]]+)/g;
+    let ul = 0;
+    let um: RegExpExecArray | null;
+    while ((um = urlRe.exec(s)) !== null) {
+      if (um.index > ul) host.append(document.createTextNode(s.slice(ul, um.index)));
+      const href = um[1];
+      const a = host.createEl("a", {
+        text: href,
+        cls: "ai-sch-out-link",
+        href,
+      });
+      a.setAttribute("rel", "noopener noreferrer");
+      a.addEventListener("click", (e) => {
+        e.preventDefault();
+        openExternalUrl(window.app, href);
+      });
+      ul = um.index + href.length;
+    }
+    if (ul < s.length) host.append(document.createTextNode(s.slice(ul)));
   };
   while ((m = re.exec(text)) !== null) {
     if (m.index > last) pushText(text.slice(last, m.index));
@@ -36,12 +57,19 @@ export function renderInline(host: HTMLElement, text: string): void {
     } else if (m[5]) {
       const linkM = /\[([^\]]+)\]\(([^)]+)\)/.exec(tok);
       if (linkM) {
+        const href = linkM[2];
         const a = host.createEl("a", {
           text: linkM[1],
           cls: "ai-sch-out-link",
-          href: linkM[2],
+          href,
         });
         a.setAttribute("rel", "noopener noreferrer");
+        if (/^https?:\/\//i.test(href)) {
+          a.addEventListener("click", (e) => {
+            e.preventDefault();
+            openExternalUrl(window.app, href);
+          });
+        }
       }
     }
     last = m.index + tok.length;
@@ -53,6 +81,8 @@ export function renderInline(host: HTMLElement, text: string): void {
 export function renderMarkdown(el: HTMLElement, md: string): void {
   el.empty();
   if (!md.trim()) return;
+  // Any leftover raw <a> or delegated clicks also go to Web Viewer.
+  bindExternalLinks(window.app, el);
 
   const lines = md.split(/\r?\n/);
   let listEl: HTMLElement | null = null;

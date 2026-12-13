@@ -22,6 +22,17 @@ import {
   type AiProviderId,
 } from "./services/aiProvider";
 import { normalizeSummaryStyle, summaryStyleDesc } from "./services/summaryStyle";
+import {
+  checkSttServer,
+  startSttServer,
+  stopSttServer,
+  sttServerBaseUrl,
+} from "./services/sttServer";
+import {
+  defaultSttUrl,
+  installWhisperStack,
+  notifyInstallResult,
+} from "./services/sttInstall";
 import { checkForPluginUpdate, fetchLatestRelease, updatePluginNow, compareVersions, pluginUpdateInfo } from "./services/updateCheck";
 import {
   type ICalendarSubscription,
@@ -243,6 +254,39 @@ export interface ISettings {
   openaiModel: string;
   /** Model for structured extraction on OpenAI. Used only in "dual" mode. */
   openaiModelExtract?: string;
+  /**
+   * Local speech-to-text endpoint (OpenAI-compatible `/audio/transcriptions`).
+   * e.g. http://127.0.0.1:8080/v1 — works offline, no API key required.
+   */
+  sttUrl: string;
+  /** Model name sent to the local STT server (whisper-1, tiny, base…). */
+  sttModel: string;
+  /** Optional Bearer for a local STT server that wants one. */
+  sttApiKey: string;
+  /** Master switch: voice input (mic) in AI chat. */
+  voiceControlEnabled: boolean;
+  /** Vosk offline STT (WASM) — alternative/complement to whisper-server. */
+  voskEnabled: boolean;
+  /** Vosk model language: ru | en. */
+  voskLang: "ru" | "en";
+  /** Optional custom URL for the Vosk model zip (alphacephei may be unreachable). */
+  voskModelUrl: string;
+  /** Optional local path to vosk-model-*.zip on desktop. */
+  voskModelPath: string;
+  /** In-plugin WASM Whisper (transformers.js) — offline after first model download. */
+  sttWasmEnabled: boolean;
+  /** WASM Whisper model id. */
+  sttWasmModel: string;
+  /** Path to whisper.cpp `whisper-server` binary (desktop voice helper). */
+  sttServerBin: string;
+  /** Path to ggml model for whisper-server. */
+  sttServerModel: string;
+  /** Host for the local voice server. */
+  sttServerHost: string;
+  /** Port for the local voice server. */
+  sttServerPort: number;
+  /** Where auto-install puts whisper-server + model (ASCII path). */
+  sttInstallDir: string;
   /** "single" — one model for all roles; "dual" — separate model for structured extraction. */
   ollamaModelMode?: "single" | "dual";
   /** Model for structured extraction (JSON parsing). Used only in "dual" mode. */
@@ -421,6 +465,21 @@ export const defaultSettings = Object.freeze({
   openaiApiKey: "",
   openaiModel: "",
   openaiModelExtract: "",
+  sttUrl: "http://127.0.0.1:8080",
+  sttModel: "whisper-1",
+  sttApiKey: "",
+  voiceControlEnabled: true,
+  voskEnabled: true,
+  voskLang: "ru",
+  voskModelUrl: "",
+  voskModelPath: "",
+  sttWasmEnabled: false,
+  sttWasmModel: "Xenova/whisper-tiny",
+  sttServerBin: "",
+  sttServerModel: "",
+  sttServerHost: "127.0.0.1",
+  sttServerPort: 8080,
+  sttInstallDir: "C:\\worklife-whisper",
   ollamaModelMode: "single" as const,
   ollamaModelExtract: "",
   ollamaContextSize: 0,
@@ -2997,6 +3056,261 @@ export class CalendarSettingsTab extends PluginSettingTab {
     const btnRow = connection.createDiv({ cls: "mcp-btn-row" });
     this.addTestConnectionButton(btnRow);
     this.addTestAiButton(btnRow);
+
+    // ── Voice / Whisper — own frame, not mixed with AI connection ───────
+    const voice = this.section(container, {
+      title: tRaw("settings.ai.sectionVoice"),
+      icon: "mic",
+    });
+
+    new Setting(voice)
+      .setName(tRaw("settings.ai.voiceControl"))
+      .setDesc(tRaw("settings.ai.voiceControlDesc"))
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.options.voiceControlEnabled !== false)
+          .onChange(async (value) => {
+            await this.plugin.writeOptions({ voiceControlEnabled: value });
+            this.render();
+          });
+      });
+
+    if (this.plugin.options.voiceControlEnabled !== false) {
+    // Vosk — offline WASM STT (no server process). Whisper stays available below.
+    new Setting(voice)
+      .setName(tRaw("settings.ai.voskEnabled"))
+      .setDesc(tRaw("settings.ai.voskEnabledDesc"))
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.options.voskEnabled !== false)
+          .onChange(async (value) => {
+            await this.plugin.writeOptions({ voskEnabled: value });
+            this.render();
+          });
+      });
+
+    if (this.plugin.options.voskEnabled !== false) {
+      new Setting(voice)
+        .setName(tRaw("settings.ai.voskLang"))
+        .setDesc(tRaw("settings.ai.voskLangDesc"))
+        .addDropdown((dropdown) => {
+          dropdown.addOption("ru", "Русский (small)");
+          dropdown.addOption("en", "English (small)");
+          dropdown.setValue(this.plugin.options.voskLang === "en" ? "en" : "ru");
+          dropdown.onChange(async (value) => {
+            await this.plugin.writeOptions({ voskLang: value === "en" ? "en" : "ru" });
+          });
+        });
+
+      new Setting(voice)
+        .setName(tRaw("settings.ai.voskModelPath"))
+        .setDesc(tRaw("settings.ai.voskModelPathDesc"))
+        .addText((text) => {
+          text
+            .setPlaceholder("D:\\models\\vosk-model-small-ru-0.22.zip")
+            .setValue(this.plugin.options.voskModelPath || "")
+            .onChange(async (value) => {
+              await this.plugin.writeOptions({ voskModelPath: value });
+            });
+          text.inputEl.addClass("mcp-input-xl");
+        });
+
+      new Setting(voice)
+        .setName(tRaw("settings.ai.voskModelUrl"))
+        .setDesc(tRaw("settings.ai.voskModelUrlDesc"))
+        .addText((text) => {
+          text
+            .setPlaceholder("https://…/vosk-model-small-ru-0.22.zip")
+            .setValue(this.plugin.options.voskModelUrl || "")
+            .onChange(async (value) => {
+              await this.plugin.writeOptions({ voskModelUrl: value });
+            });
+          text.inputEl.addClass("mcp-input-xl");
+        });
+    }
+
+    // Engine: WASM Whisper (experimental) vs local whisper.cpp.
+    new Setting(voice)
+      .setName(tRaw("settings.ai.sttWasmEnabled"))
+      .setDesc(tRaw("settings.ai.sttWasmEnabledDesc"))
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.options.sttWasmEnabled === true)
+          .onChange(async (value) => {
+            await this.plugin.writeOptions({ sttWasmEnabled: value });
+            this.render();
+          });
+      });
+
+    const wasmOn = this.plugin.options.sttWasmEnabled === true;
+
+    if (wasmOn) {
+      // WASM mode: one field only.
+      new Setting(voice)
+        .setName(tRaw("settings.ai.sttWasmModel"))
+        .setDesc(tRaw("settings.ai.sttWasmModelDesc"))
+        .addDropdown((dropdown) => {
+          dropdown.addOption("Xenova/whisper-tiny", "tiny (~40 MB)");
+          dropdown.addOption("Xenova/whisper-base", "base (~80 MB)");
+          dropdown.addOption("Xenova/whisper-small", "small (~250 MB)");
+          dropdown.setValue(this.plugin.options.sttWasmModel || "Xenova/whisper-tiny");
+          dropdown.onChange(async (value) => {
+            await this.plugin.writeOptions({ sttWasmModel: value });
+          });
+        });
+    } else {
+      // Local whisper.cpp mode: install + server controls only.
+      new Setting(voice)
+        .setName(tRaw("settings.ai.sttHelpTitle"))
+        .setDesc(tRaw("settings.ai.sttHelpBody"));
+
+      let installModelId = "base";
+
+      new Setting(voice)
+        .setName(tRaw("settings.ai.sttInstallDir"))
+        .setDesc(tRaw("settings.ai.sttInstallDirDesc"))
+        .addText((text) => {
+          text
+            .setPlaceholder("C:\\worklife-whisper")
+            .setValue(this.plugin.options.sttInstallDir || "C:\\worklife-whisper")
+            .onChange(async (value) => {
+              await this.plugin.writeOptions({ sttInstallDir: value });
+            });
+          text.inputEl.addClass("mcp-input-xl");
+        });
+
+      new Setting(voice)
+        .setName(tRaw("settings.ai.sttInstallModel"))
+        .setDesc(tRaw("settings.ai.sttInstallModelDesc"))
+        .addDropdown((dropdown) => {
+          dropdown.addOption("tiny", "tiny (~75 MB)");
+          dropdown.addOption("base", "base (~142 MB)");
+          dropdown.addOption("small", "small (~466 MB)");
+          dropdown.setValue("base");
+          dropdown.onChange((value) => {
+            installModelId = value;
+          });
+        });
+
+      new Setting(voice)
+        .setName(tRaw("settings.ai.sttInstallAuto"))
+        .setDesc(tRaw("settings.ai.sttInstallAutoDesc"))
+        .addButton((btn) =>
+          btn
+            .setButtonText(tRaw("settings.ai.sttInstallRun"))
+            .setCta()
+            .onClick(async () => {
+              const installDir = (this.plugin.options.sttInstallDir || "").trim() || "C:\\worklife-whisper";
+              // eslint-disable-next-line no-control-regex -- ASCII-only path check
+              if (/[^ -~]/.test(installDir)) {
+                new Notice(tRaw("settings.ai.sttInstallDirAscii"));
+                return;
+              }
+              const statusEl = voice.createDiv({
+                cls: "mcp-btn-row",
+                text: tRaw("settings.ai.sttInstallRunning"),
+              });
+              try {
+                const res = await installWhisperStack({
+                  installDir,
+                  modelId: installModelId,
+                  onProgress: (s) => {
+                    statusEl.setText(s);
+                  },
+                });
+                await this.plugin.writeOptions({
+                  sttServerBin: res.bin,
+                  sttServerModel: res.model,
+                  sttUrl: defaultSttUrl(),
+                  sttInstallDir: installDir,
+                });
+                notifyInstallResult(res);
+                statusEl.setText(tRaw("settings.ai.sttInstallDone"));
+                this.render();
+              } catch (e) {
+                statusEl.setText(String(e instanceof Error ? e.message : e));
+                new Notice(String(e instanceof Error ? e.message : e));
+              }
+            }),
+        );
+
+      new Setting(voice)
+        .setName(tRaw("settings.ai.sttServerBin"))
+        .setDesc(tRaw("settings.ai.sttServerBinDesc"))
+        .addText((text) => {
+          text
+            .setPlaceholder("C:\\whisper\\whisper-bin-x64\\Release\\whisper-server.exe")
+            .setValue(this.plugin.options.sttServerBin || "")
+            .onChange(async (value) => {
+              await this.plugin.writeOptions({ sttServerBin: value });
+            });
+          text.inputEl.addClass("mcp-input-xl");
+        });
+
+      new Setting(voice)
+        .setName(tRaw("settings.ai.sttServerModel"))
+        .setDesc(tRaw("settings.ai.sttServerModelDesc"))
+        .addText((text) => {
+          text
+            .setPlaceholder("C:\\whisper\\whisper.cpp\\models\\ggml-base.bin")
+            .setValue(this.plugin.options.sttServerModel || "")
+            .onChange(async (value) => {
+              await this.plugin.writeOptions({ sttServerModel: value });
+            });
+          text.inputEl.addClass("mcp-input-xl");
+        });
+
+      new Setting(voice)
+        .setName(tRaw("settings.ai.sttServerPort"))
+        .setDesc(tRaw("settings.ai.sttServerPortDesc"))
+        .addText((text) => {
+          text
+            .setPlaceholder("8080")
+            .setValue(String(this.plugin.options.sttServerPort ?? 8080))
+            .onChange(async (value) => {
+              const n = Number(value);
+              await this.plugin.writeOptions({ sttServerPort: Number.isFinite(n) && n > 0 ? n : 8080 });
+            });
+          text.inputEl.addClass("mcp-input-xl");
+        });
+
+      const sttBtnRow = voice.createDiv({ cls: "mcp-btn-row" });
+      new Setting(sttBtnRow)
+        .addButton((btn) =>
+          btn
+            .setButtonText(tRaw("settings.ai.sttServerStart"))
+            .setCta()
+            .onClick(async () => {
+              const host = this.plugin.options.sttServerHost || "127.0.0.1";
+              const port = this.plugin.options.sttServerPort || 8080;
+              const ok = await startSttServer({
+                bin: this.plugin.options.sttServerBin || "",
+                model: this.plugin.options.sttServerModel || "",
+                host,
+                port,
+              });
+              if (ok) {
+                await this.plugin.writeOptions({ sttUrl: sttServerBaseUrl({ host, port }) });
+              }
+            }),
+        )
+        .addButton((btn) =>
+          btn.setButtonText(tRaw("settings.ai.sttServerStop")).onClick(() => {
+            new Notice(stopSttServer() ? tRaw("settings.ai.sttServerStopped") : tRaw("settings.ai.sttServerNotRunning"));
+          }),
+        )
+        .addButton((btn) =>
+          btn.setButtonText(tRaw("settings.ai.sttServerTest")).onClick(async () => {
+            const base = sttServerBaseUrl({
+              host: this.plugin.options.sttServerHost || "127.0.0.1",
+              port: this.plugin.options.sttServerPort || 8080,
+            });
+            const res = await checkSttServer(base);
+            new Notice(res.ok ? tRaw("settings.ai.sttServerOk") : `${tRaw("settings.ai.sttServerFail")}: ${res.detail}`);
+          }),
+        );
+    }
+    } // end voiceControlEnabled
 
     // ── 3. Models ────────────────────────────────────────────────────────
     const models = this.section(container, {

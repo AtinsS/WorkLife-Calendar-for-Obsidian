@@ -1,6 +1,25 @@
 // Jest setup — provide browser/Obsidian globals used by the plugin at runtime.
 const momentLib = require("moment");
 const moment = momentLib.default || momentLib;
+const { TextEncoder, TextDecoder } = require("util");
+
+if (typeof global.TextEncoder === "undefined") {
+  global.TextEncoder = TextEncoder;
+}
+if (typeof global.TextDecoder === "undefined") {
+  global.TextDecoder = TextDecoder;
+}
+// jsdom Blob often lacks arrayBuffer(); MediaRecorder/Whisper code relies on it.
+if (typeof Blob !== "undefined" && typeof Blob.prototype.arrayBuffer !== "function") {
+  Blob.prototype.arrayBuffer = function () {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error("Blob read failed"));
+      reader.readAsArrayBuffer(this);
+    });
+  };
+}
 
 // Obsidian exposes moment on window; habit/task code relies on it.
 window.moment = moment;

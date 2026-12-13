@@ -14982,6 +14982,36 @@ input.ai-task-time-input.ai-task-est-input {
   border-color: rgba(255, 255, 255, 0.18);
 }
 
+/* Voice input (speech → text) in the AI chat composer */
+.ai-ask-mic {
+  min-width: 32px;
+  padding-left: 8px;
+  padding-right: 8px;
+  line-height: 1;
+}
+
+.ai-ask-mic.is-live {
+  color: #ffd0d0;
+  border-color: rgba(240, 101, 101, 0.65);
+  background: color-mix(in srgb, #f06565 28%, transparent);
+  animation: ai-ask-mic-pulse 1.15s ease-in-out infinite;
+}
+
+.ai-ask-mic.is-busy {
+  opacity: 0.7;
+  cursor: progress;
+}
+
+@keyframes ai-ask-mic-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(240, 101, 101, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(240, 101, 101, 0);
+  }
+}
+
 /* @-mention popup over the composer */
 .ai-ask-mention {
   position: absolute;

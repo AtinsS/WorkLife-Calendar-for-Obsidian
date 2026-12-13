@@ -2,6 +2,7 @@ import type { App } from "obsidian";
 import { Notice, normalizePath, TFile as TFileClass } from "obsidian";
 import { get } from "svelte/store";
 import { CustomModal } from "../ui/CustomModal";
+import { openExternalUrl } from "../ui/openExternalUrl";
 import { mountTypingBlock } from "../ui/typingDots";
 import { tRaw } from "../i18n";
 import { settings } from "../ui/stores";
@@ -680,12 +681,19 @@ export class AIScheduleModal extends CustomModal {
       } else if (m[5]) {
         const linkM = /\[([^\]]+)\]\(([^)]+)\)/.exec(tok);
         if (linkM) {
+          const href = linkM[2];
           const a = host.createEl("a", {
             text: linkM[1],
             cls: "ai-sch-out-link",
-            href: linkM[2],
+            href,
           });
           a.setAttribute("rel", "noopener noreferrer");
+          if (/^https?:\/\//i.test(href)) {
+            a.addEventListener("click", (e) => {
+              e.preventDefault();
+              openExternalUrl(this.app, href);
+            });
+          }
         }
       }
       last = m.index + tok.length;
