@@ -54,12 +54,4 @@ export default [
       "eslint-comments/no-restricted-disable": "off",
     },
   },
-  {
-    files: ["src/services/wasmWhisper.ts"],
-    rules: {
-      // Dynamic import() is used only after verifying the URL against the
-      // hardcoded TRANSFORMERS_JS_URLS allowlist (no user input).
-      "no-unsanitized/method": "off",
-    },
-  },
 ];

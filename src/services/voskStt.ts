@@ -7,7 +7,8 @@
 
 export type VoskLang = "ru" | "en";
 
-import { requestUrl } from "obsidian";
+import { Platform, requestUrl } from "obsidian";
+import { createModel as createVoskModel } from "vosk-browser";
 
 /** Public model zips + mirrors. First run needs network; then Cache Storage. */
 export const VOSK_MODEL_URLS: Record<VoskLang, string[]> = {
@@ -28,10 +29,6 @@ export function voskModelPrimaryUrl(lang: VoskLang): string {
   return VOSK_MODEL_URLS[lang][0];
 }
 
-const VOSK_BROWSER_URLS = [
-  "https://cdn.jsdelivr.net/npm/vosk-browser@0.0.8/dist/vosk.js",
-  "https://unpkg.com/vosk-browser@0.0.8/dist/vosk.js",
-];
 const VOSK_CACHE = "wl-vosk-stt-v1";
 
 type ProgressFn = (status: string) => void;
@@ -49,77 +46,8 @@ export interface VoskModel {
   terminate?: () => void;
 }
 
-interface VoskBrowserModule {
-  createModel: (url: string) => Promise<VoskModel>;
-}
-
-let voskMod: VoskBrowserModule | null = null;
 let modelPromise: Promise<VoskModel> | null = null;
 let activeLang = "";
-
-/** Load a classic UMD script (vosk-browser attaches `global.Vosk`). */
-function loadScript(url: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const el = document.createElement("script");
-    el.src = url;
-    el.async = true;
-    el.onload = () => resolve();
-    el.onerror = () => reject(new Error(`script ${url} failed`));
-    document.head.appendChild(el);
-  });
-}
-
-function extractVoskApi(mod: unknown): VoskBrowserModule | null {
-  const m = mod as {
-    createModel?: (url: string) => Promise<VoskModel>;
-    default?: { createModel?: (url: string) => Promise<VoskModel> };
-    Vosk?: { createModel?: (url: string) => Promise<VoskModel> };
-  };
-  if (!m) return null;
-  if (typeof m.createModel === "function") return { createModel: m.createModel };
-  if (m.default && typeof m.default.createModel === "function") {
-    return { createModel: m.default.createModel };
-  }
-  if (m.Vosk && typeof m.Vosk.createModel === "function") {
-    return { createModel: m.Vosk.createModel };
-  }
-  return null;
-}
-
-function apiFromGlobal(): VoskBrowserModule | null {
-  const w = window as unknown as {
-    Vosk?: unknown;
-    vosk?: unknown;
-  };
-  return extractVoskApi(w.Vosk) || extractVoskApi(w.vosk) || extractVoskApi(window);
-}
-
-async function loadVoskBrowser(): Promise<VoskBrowserModule> {
-  if (voskMod) return voskMod;
-
-  const already = apiFromGlobal();
-  if (already) {
-    voskMod = already;
-    return already;
-  }
-
-  let lastErr = "";
-  for (const url of VOSK_BROWSER_URLS) {
-    try {
-      // UMD build → script tag sets window.Vosk (import() does not).
-      await loadScript(url);
-      const api = apiFromGlobal();
-      if (api) {
-        voskMod = api;
-        return api;
-      }
-      lastErr = "createModel missing after script load";
-    } catch (e) {
-      lastErr = e instanceof Error ? e.message : String(e);
-    }
-  }
-  throw new Error(`Vosk browser lib failed to load: ${lastErr}`);
-}
 
 /** Download model zip via Obsidian requestUrl (CORS-safe) with mirrors. */
 async function downloadModel(
@@ -146,6 +74,9 @@ async function downloadModel(
 
 /** Load zip bytes from a local desktop path (vosk-model-*.zip). */
 async function loadLocalModelFile(path: string): Promise<ArrayBuffer> {
+  if (!Platform.isDesktop) {
+    throw new Error("Local Vosk model path is desktop-only.");
+  }
   const fs = (await import("fs")) as unknown as {
     readFileSync(p: string): Uint8Array;
     existsSync(p: string): boolean;
@@ -220,11 +151,9 @@ export async function getVoskModel(src: VoskSource): Promise<VoskModel> {
 
   activeLang = cacheId;
   modelPromise = (async () => {
-    src.onProgress?.("Loading Vosk engine…");
-    const mod = await loadVoskBrowser();
     const modelUrl = await resolveModelUrl(src);
     src.onProgress?.("Loading Vosk model…");
-    const model = await mod.createModel(modelUrl);
+    const model = (await createVoskModel(modelUrl)) as unknown as VoskModel;
     if (!model?.KaldiRecognizer) {
       throw new Error("Vosk model has no KaldiRecognizer");
     }
@@ -337,5 +266,4 @@ export async function transcribeWithVosk(opts: {
 export function resetVoskForTests(): void {
   modelPromise = null;
   activeLang = "";
-  voskMod = null;
 }

@@ -160,6 +160,19 @@ export function isTFolder(file: unknown): boolean {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const requestUrl = jest.fn().mockResolvedValue({ status: 200, text: "{}", json: {} } as any);
 
+export const Platform = {
+  isDesktop: true,
+  isDesktopApp: true,
+  isMobile: false,
+  isMobileApp: false,
+  isIosApp: false,
+  isAndroidApp: false,
+  isMacOS: false,
+  isWin: true,
+  isLinux: false,
+  isSafari: false,
+};
+
 export class App {
   vault: unknown;
   workspace: unknown;

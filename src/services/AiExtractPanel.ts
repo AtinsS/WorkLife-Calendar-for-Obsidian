@@ -308,6 +308,7 @@ export class AiExtractPanel {
       if (!host) return;
       if (!this.analysisRawEl) {
         host.empty();
+        host.addClass("has-raw");
         this.analysisRawEl = host.createDiv({ cls: "ai-analysis-raw" });
       }
       this.analysisRawEl.textContent = this.analysisPending;
@@ -323,6 +324,7 @@ export class AiExtractPanel {
     this.analysisRawEl = null;
     this.analysisPending = "";
     if (this.analysisStreamEl) {
+      this.analysisStreamEl.removeClass("has-raw");
       // Spinner centered in the field; model label lives ABOVE the field
       const opts = get(settings) as {
         ollamaModel?: string;
@@ -340,7 +342,10 @@ export class AiExtractPanel {
 
   /** Empty result: red panel, no loader — only the "not found" message. */
   private showNoTasksResult(): void {
-    if (this.analysisStreamEl) this.analysisStreamEl.empty();
+    if (this.analysisStreamEl) {
+      this.analysisStreamEl.removeClass("has-raw");
+      this.analysisStreamEl.empty();
+    }
     this.analysisSpinnerEl?.addClass("ai-hidden");
     if (this.analysisPanelEl) {
       this.analysisPanelEl.removeClass("ai-analysis-active");

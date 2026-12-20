@@ -26,6 +26,7 @@ export default class TaskView extends ItemView {
   private projectSidebar: HTMLElement | null = null;
   private panelsContainer: HTMLElement | null = null;
   private sidebarEl: HTMLElement | null = null;
+  private mainContentEl: HTMLElement | null = null;
   private resizeHandleEl: HTMLElement | null = null;
   private tasksUnsub: (() => void) | null = null;
   private projectsUnsub: (() => void) | null = null;
@@ -73,6 +74,7 @@ export default class TaskView extends ItemView {
     // Main layout: optional collapsible sidebar + panels
     const body = this.contentEl.createDiv({ cls: "task-view-body" });
     const mainContent = body.createDiv({ cls: "task-view-main" });
+    this.mainContentEl = mainContent;
 
     // Sidebar: project list (user-resizable width, collapsed by default for clean layout)
     const sidebar = mainContent.createDiv({ cls: "task-view-sidebar" });
@@ -80,6 +82,7 @@ export default class TaskView extends ItemView {
     this.applySidebarWidth(sidebar, this.loadSidebarWidth());
     const sidebarOpen = this.loadSidebarOpen();
     sidebar.toggleClass("is-collapsed", !sidebarOpen);
+    mainContent.toggleClass("is-sidebar-collapsed", !sidebarOpen);
 
     const sidebarTitle = sidebar.createDiv({ cls: "task-view-sidebar-title" });
     sidebarTitle.createSpan({ text: tRaw("tasks.panel.menuProjects").replace("📂 ", "") });
@@ -123,6 +126,7 @@ export default class TaskView extends ItemView {
       const nextCollapsed = !this.sidebarEl.hasClass("is-collapsed");
       this.sidebarEl.toggleClass("is-collapsed", nextCollapsed);
       this.resizeHandleEl.toggleClass("is-collapsed", nextCollapsed);
+      this.mainContentEl?.toggleClass("is-sidebar-collapsed", nextCollapsed);
       this.app.saveLocalStorage(SIDEBAR_OPEN_KEY, !nextCollapsed);
       this.taskPanel?.$set({ sidebarOpen: !nextCollapsed });
     };

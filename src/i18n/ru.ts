@@ -513,11 +513,6 @@ export const ru = {
       sttApiKey: "API-ключ STT",
       sttApiKeyDesc: "Необязательный Bearer для локального STT-сервера. Обычно можно оставить пустым.",
       sttApiKeyPlaceholder: "необязательно",
-      sttWasmEnabled: "WASM Whisper (экспериментальный)",
-      sttWasmEnabledDesc:
-        "Whisper внутри плагина через CDN. По умолчанию выключен — в Obsidian нестабилен. Лучше указать локальный URL распознавания.",
-      sttWasmModel: "Модель WASM Whisper",
-      sttWasmModelDesc: "tiny — быстрее. base/small — точнее, но медленнее на CPU.",
       sttHelpTitle: "Локальный голосовой сервер (whisper.cpp)",
       sttHelpBody:
         "Автоустановка (рекомендуется): выбери размер модели и нажми «Скачать whisper». Подтянутся whisper-server и ggml с ggml-org/whisper.cpp, пути заполнятся ниже.\nПотом «Запустить». Голос в ИИ-чате работает офлайн — без ключа OpenAI.",

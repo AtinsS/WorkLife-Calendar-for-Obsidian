@@ -81,10 +81,6 @@ export interface SttSettings {
   sttModel?: string;
   /** Optional Bearer if the local server wants one. */
   sttApiKey?: string;
-  /** In-plugin WASM Whisper (offline after first download). */
-  sttWasmEnabled?: boolean;
-  /** WASM model id, default Xenova/whisper-tiny. */
-  sttWasmModel?: string;
   /** Optional engine override. */
   sttEngine?: SttPreference;
   /** Legacy OpenAI fields — ignored for engine selection; local `sttUrl` wins. */

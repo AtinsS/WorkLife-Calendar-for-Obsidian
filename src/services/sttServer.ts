@@ -30,7 +30,7 @@ export function stopSttServer(): boolean {
   if (!child) return false;
   const pid = child.pid;
   try {
-    if (pid) {
+    if (Platform.isDesktop && pid) {
       void import("child_process").then((cp) => {
         try {
           (cp as { exec?: (c: string) => void }).exec?.(`taskkill /PID ${pid} /T /F`);
@@ -98,154 +98,154 @@ export async function ensureSttServerRunning(cfg: SttServerConfig): Promise<bool
 }
 
 export async function startSttServer(cfg: SttServerConfig): Promise<boolean> {
-  if (!Platform.isDesktop) {
-    new Notice("Voice server start is desktop-only. Launch whisper-server manually.");
-    return false;
-  }
-  const bin = (cfg.bin || "").trim();
-  const model = (cfg.model || "").trim();
-  if (!bin || !model) {
-    new Notice("Set whisper-server binary and model paths first.");
-    return false;
-  }
+  if (Platform.isDesktop) {
+    const bin = (cfg.bin || "").trim();
+    const model = (cfg.model || "").trim();
+    if (!bin || !model) {
+      new Notice("Set whisper-server binary and model paths first.");
+      return false;
+    }
 
-  // Fast file existence check before spawn (avoids silent failure).
-  try {
-    const fs = (await import("fs")) as unknown as { existsSync(p: string): boolean };
-    if (!fs.existsSync(bin)) {
-      new Notice(`whisper-server not found:\n${bin}`);
+    // Fast file existence check before spawn (avoids silent failure).
+    try {
+      const fs = (await import("fs")) as unknown as { existsSync(p: string): boolean };
+      if (!fs.existsSync(bin)) {
+        new Notice(`whisper-server not found:\n${bin}`);
+        return false;
+      }
+      if (!fs.existsSync(model)) {
+        new Notice(`Model not found:\n${model}`);
+        return false;
+      }
+      // Non-ASCII install paths crash whisper-server.exe on model load (0xC0000409).
+      if (/[^ -~]/.test(bin) || /[^ -~]/.test(model)) {
+        new Notice(
+          "whisper-server needs an ASCII-only path (no Cyrillic). Move it to e.g. C:\\worklife-whisper or V:\\whisper.",
+        );
+        return false;
+      }
+    } catch {
+      /* ignore */
+    }
+
+    const base = sttServerBaseUrl(cfg);
+
+    // Already up? Don't spawn a second copy. Timeouts keep this fast (~1s).
+    const existing = await checkSttServer(base);
+    if (existing.ok) {
+      new Notice(`Local STT server already running on ${base}`);
+      return true;
+    }
+
+    if (isSttServerRunning()) {
+      new Notice("Local STT server process is already spawned.");
+      return true;
+    }
+
+    let spawnFn: (
+      cmd: string,
+      args: string[],
+      opts?: Record<string, unknown>,
+    ) => ChildProcessLike;
+    try {
+      const cp = (await import("child_process")) as unknown as {
+        spawn: (
+          cmd: string,
+          args: string[],
+          opts?: Record<string, unknown>,
+        ) => ChildProcessLike;
+      };
+      spawnFn = cp.spawn;
+    } catch {
+      new Notice("child_process is unavailable in this environment.");
       return false;
     }
-    if (!fs.existsSync(model)) {
-      new Notice(`Model not found:\n${model}`);
-      return false;
-    }
-    // Non-ASCII install paths crash whisper-server.exe on model load (0xC0000409).
-    if (/[^ -~]/.test(bin) || /[^ -~]/.test(model)) {
+
+    try {
+      const args = buildSttServerArgs(cfg);
+      const path = (await import("path")) as unknown as {
+        dirname(p: string): string;
+        join(...parts: string[]): string;
+      };
+      const fs = (await import("fs")) as unknown as {
+        mkdirSync(dir: string, o?: { recursive?: boolean }): void;
+        createWriteStream(p: string): { write(s: string): void; end(): void };
+      };
+      const cwd = path.dirname(bin);
+      const logPath = path.join(cwd, "whisper-server.log");
+      try {
+        fs.mkdirSync(cwd, { recursive: true });
+      } catch {
+        /* ignore */
+      }
+
+      // Detached + cwd next to the exe so ggml-*.dll load correctly.
+      // stdio to a log file (not "ignore") — we need crash reasons.
+      const out = fs.createWriteStream(logPath);
+      const proc = spawnFn(bin, args, {
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        cwd,
+      });
+      child = proc;
+      try {
+        (proc as unknown as { stdout?: { on(e: string, cb: (c: unknown) => void): void } }).stdout?.on(
+          "data",
+          (c: unknown) => out.write(chunkToText(c)),
+        );
+        (proc as unknown as { stderr?: { on(e: string, cb: (c: unknown) => void): void } }).stderr?.on(
+          "data",
+          (c: unknown) => out.write(chunkToText(c)),
+        );
+      } catch {
+        /* ignore */
+      }
+      try {
+        proc.unref?.();
+      } catch {
+        /* older Node */
+      }
+
+      proc.on("error", (err: unknown) => {
+        try {
+          out.write(`ERROR ${errorMessage(err)}\n`);
+          out.end();
+        } catch {
+          /* ignore */
+        }
+        if (child === proc) child = null;
+      });
+      proc.on("exit", (code?: unknown) => {
+        try {
+          const codeStr = typeof code === "number" || typeof code === "string" ? String(code) : "unknown";
+          out.write(`EXIT ${codeStr}\n`);
+          out.end();
+        } catch {
+          /* ignore */
+        }
+        if (child === proc) child = null;
+      });
+
+      // ~4s max wait (6 × 700ms) — then return; model may still be loading.
+      for (let i = 0; i < 6; i++) {
+        await new Promise((r) => window.setTimeout(r, 700));
+        const health = await checkSttServer(base);
+        if (health.ok) {
+          new Notice(`Local STT server running on ${base}`);
+          return true;
+        }
+      }
       new Notice(
-        "whisper-server needs an ASCII-only path (no Cyrillic). Move it to e.g. C:\\worklife-whisper or V:\\whisper.",
+        `STT server spawned (pid ${proc.pid ?? "?"}) — still starting. Log: ${logPath}`,
       );
+      return true;
+    } catch (e) {
+      child = null;
+      new Notice(errorMessage(e));
       return false;
     }
-  } catch {
-    /* ignore */
   }
-
-  const base = sttServerBaseUrl(cfg);
-
-  // Already up? Don't spawn a second copy. Timeouts keep this fast (~1s).
-  const existing = await checkSttServer(base);
-  if (existing.ok) {
-    new Notice(`Local STT server already running on ${base}`);
-    return true;
-  }
-
-  if (isSttServerRunning()) {
-    new Notice("Local STT server process is already spawned.");
-    return true;
-  }
-
-  let spawnFn: (
-    cmd: string,
-    args: string[],
-    opts?: Record<string, unknown>,
-  ) => ChildProcessLike;
-  try {
-    const cp = (await import("child_process")) as unknown as {
-      spawn: (
-        cmd: string,
-        args: string[],
-        opts?: Record<string, unknown>,
-      ) => ChildProcessLike;
-    };
-    spawnFn = cp.spawn;
-  } catch {
-    new Notice("child_process is unavailable in this environment.");
-    return false;
-  }
-
-  try {
-    const args = buildSttServerArgs(cfg);
-    const path = (await import("path")) as unknown as {
-      dirname(p: string): string;
-      join(...parts: string[]): string;
-    };
-    const fs = (await import("fs")) as unknown as {
-      mkdirSync(dir: string, o?: { recursive?: boolean }): void;
-      createWriteStream(p: string): { write(s: string): void; end(): void };
-    };
-    const cwd = path.dirname(bin);
-    const logPath = path.join(cwd, "whisper-server.log");
-    try {
-      fs.mkdirSync(cwd, { recursive: true });
-    } catch {
-      /* ignore */
-    }
-
-    // Detached + cwd next to the exe so ggml-*.dll load correctly.
-    // stdio to a log file (not "ignore") — we need crash reasons.
-    const out = fs.createWriteStream(logPath);
-    const proc = spawnFn(bin, args, {
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      cwd,
-    });
-    child = proc;
-    try {
-      (proc as unknown as { stdout?: { on(e: string, cb: (c: unknown) => void): void } }).stdout?.on(
-        "data",
-        (c: unknown) => out.write(chunkToText(c)),
-      );
-      (proc as unknown as { stderr?: { on(e: string, cb: (c: unknown) => void): void } }).stderr?.on(
-        "data",
-        (c: unknown) => out.write(chunkToText(c)),
-      );
-    } catch {
-      /* ignore */
-    }
-    try {
-      proc.unref?.();
-    } catch {
-      /* older Node */
-    }
-
-    proc.on("error", (err: unknown) => {
-      try {
-        out.write(`ERROR ${errorMessage(err)}\n`);
-        out.end();
-      } catch {
-        /* ignore */
-      }
-      if (child === proc) child = null;
-    });
-    proc.on("exit", (code?: unknown) => {
-      try {
-        const codeStr = typeof code === "number" || typeof code === "string" ? String(code) : "unknown";
-        out.write(`EXIT ${codeStr}\n`);
-        out.end();
-      } catch {
-        /* ignore */
-      }
-      if (child === proc) child = null;
-    });
-
-    // ~4s max wait (6 × 700ms) — then return; model may still be loading.
-    for (let i = 0; i < 6; i++) {
-      await new Promise((r) => window.setTimeout(r, 700));
-      const health = await checkSttServer(base);
-      if (health.ok) {
-        new Notice(`Local STT server running on ${base}`);
-        return true;
-      }
-    }
-    new Notice(
-      `STT server spawned (pid ${proc.pid ?? "?"}) — still starting. Log: ${logPath}`,
-    );
-    return true;
-  } catch (e) {
-    child = null;
-    new Notice(errorMessage(e));
-    return false;
-  }
+  new Notice("Voice server start is desktop-only. Launch whisper-server manually.");
+  return false;
 }

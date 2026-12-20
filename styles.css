@@ -13466,7 +13466,7 @@ input.ai-task-time-input.ai-task-time-input {
 }
 
 /* Live model output while the extractor streams */
-.ai-analysis-stream:has(.ai-analysis-raw) {
+.ai-analysis-stream.has-raw {
   display: block;
   max-height: 240px;
 }
@@ -14515,19 +14515,19 @@ input.ai-task-time-input.ai-task-est-input {
   justify-content: flex-start;
 }
 
-.ai-ask-msg--assistant:has(.is-streaming) {
+.ai-ask-msg--assistant.is-streaming-row {
   width: auto;
   max-width: 100%;
   align-self: flex-start;
 }
 
-.ai-ask-msg--assistant:has(.is-streaming) .ai-ask-msg-col {
+.ai-ask-msg--assistant.is-streaming-row .ai-ask-msg-col {
   flex: 0 1 auto;
   width: auto;
 }
 
 /* Live reasoning block (Qwen3 thinking) inside the streaming bubble */
-.ai-ask-msg-body.is-streaming:has(.ai-ask-thinking) {
+.ai-ask-msg-body.is-streaming.has-thinking {
   display: block;
   width: auto;
   max-width: 100%;
@@ -14950,16 +14950,16 @@ input.ai-task-time-input.ai-task-est-input {
   cursor: not-allowed;
 }
 
-.ai-ask-send--stop {
-  background: color-mix(in srgb, #f06565 22%, transparent) !important;
-  border-color: rgba(240, 101, 101, 0.4) !important;
-  color: #f5a0a0 !important;
-  box-shadow: none !important;
+.ai-ask-composer-row .ai-ask-send.ai-ask-send--stop {
+  background: color-mix(in srgb, #f06565 22%, transparent);
+  border-color: rgba(240, 101, 101, 0.4);
+  color: #f5a0a0;
+  box-shadow: none;
 }
 
-.ai-ask-send--stop:hover {
-  background: color-mix(in srgb, #f06565 32%, transparent) !important;
-  color: #ffd0d0 !important;
+.ai-ask-composer-row .ai-ask-send.ai-ask-send--stop:hover {
+  background: color-mix(in srgb, #f06565 32%, transparent);
+  color: #ffd0d0;
 }
 
 /* Tools catalog button in the composer */
@@ -19174,14 +19174,14 @@ button.is-disabled {
    ============================================ */
 .task-view-sidebar.is-collapsed,
 .task-view-sidebar-resize.is-collapsed {
-  display: none !important;
+  display: none;
 }
 
-.task-view-main:has(.task-view-sidebar.is-collapsed) .task-view-panels {
+.task-view-main.is-sidebar-collapsed .task-view-panels {
   padding: 14px 20px 20px;
 }
 
-.task-view-main:has(.task-view-sidebar.is-collapsed) .task-view-panels .panels-container {
+.task-view-main.is-sidebar-collapsed .task-view-panels .panels-container {
   width: 100%;
   max-width: 1160px;
   margin: 0 auto;
@@ -19313,18 +19313,19 @@ button.is-disabled {
   height: 14px;
 }
 
-.task-hero-date-btn {
+.task-hero-date-row button.task-hero-date-btn,
+.habit-mini-analytics-header button.task-hero-date-btn {
   appearance: none;
   -webkit-appearance: none;
-  background: transparent !important;
-  background-color: transparent !important;
-  border: none !important;
-  box-shadow: none !important;
-  padding: 0 !important;
+  background: transparent;
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
   margin: 0;
-  height: auto !important;
-  min-height: 0 !important;
-  border-radius: 0 !important;
+  height: auto;
+  min-height: 0;
+  border-radius: 0;
   line-height: 1.3;
   font-size: 13px;
   font-weight: 550;
@@ -19336,14 +19337,18 @@ button.is-disabled {
   transition: color 0.15s ease;
 }
 
-.task-hero-date-btn:hover,
-.task-hero-date-btn:focus,
-.task-hero-date-btn:focus-visible,
-.task-hero-date-btn:active {
-  background: transparent !important;
-  background-color: transparent !important;
-  border: none !important;
-  box-shadow: none !important;
+.task-hero-date-row button.task-hero-date-btn:hover,
+.task-hero-date-row button.task-hero-date-btn:focus,
+.task-hero-date-row button.task-hero-date-btn:focus-visible,
+.task-hero-date-row button.task-hero-date-btn:active,
+.habit-mini-analytics-header button.task-hero-date-btn:hover,
+.habit-mini-analytics-header button.task-hero-date-btn:focus,
+.habit-mini-analytics-header button.task-hero-date-btn:focus-visible,
+.habit-mini-analytics-header button.task-hero-date-btn:active {
+  background: transparent;
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
   color: var(--mcp-text, var(--text-normal));
 }
 
@@ -19508,15 +19513,17 @@ button.is-disabled {
   height: 13px;
 }
 
-.task-hero-search-input {
+.task-hero-search input.task-hero-search-input,
+.task-hero-search input.task-hero-search-input:focus,
+.task-hero-search input.task-hero-search-input:focus-visible {
   flex: 1;
   min-width: 0;
   height: 100%;
-  border: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  outline: none !important;
-  padding: 0 !important;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+  padding: 0;
   font-size: 12px;
   font-weight: 500;
   color: var(--mcp-text, var(--text-normal));

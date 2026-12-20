@@ -513,11 +513,6 @@ export const en = {
       sttApiKey: "STT API key",
       sttApiKeyDesc: "Optional Bearer for a local STT server. Leave empty for most local setups.",
       sttApiKeyPlaceholder: "optional",
-      sttWasmEnabled: "WASM Whisper (experimental)",
-      sttWasmEnabledDesc:
-        "In-plugin Whisper via CDN. Off by default — unstable inside Obsidian. Prefer a local Speech-to-text URL.",
-      sttWasmModel: "WASM Whisper model",
-      sttWasmModelDesc: "tiny is fastest. base/small are more accurate but slower on CPU.",
       sttHelpTitle: "Local voice server (whisper.cpp)",
       sttHelpBody:
         "Auto-install (recommended): pick a model size and click Download. It fetches whisper-server + ggml from ggml-org/whisper.cpp and fills in the paths below.\nThen click Start. Voice in AI chat works fully offline — no OpenAI key.",

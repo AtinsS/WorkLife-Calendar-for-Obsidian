@@ -28,11 +28,10 @@ AI features work on desktop (hidden on mobile). Local backends process data enti
 
 ## Voice input (Experimental)
 
-Built-in microphone button in the AI chat with three engines:
+Built-in microphone button in the AI chat with two engines:
 
 1. **Vosk (WASM):** fully offline speech recognition (`ru` / `en`) with model caching after the first download.
 2. **Local `whisper-server` (desktop):** OpenAI-compatible local `whisper.cpp` server. Includes optional one-click installation on Windows with SHA-256 verification of the official archive.
-3. **Built-in WASM Whisper (optional):** offline engine powered by `transformers.js` with caching after the first download.
 
 ## Privacy & security
 

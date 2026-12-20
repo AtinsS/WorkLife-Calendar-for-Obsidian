@@ -53,6 +53,9 @@ function quote(p: string): string {
 }
 
 async function runPowershell(script: string): Promise<void> {
+  if (!Platform.isDesktop) {
+    throw new Error("Auto-install is desktop-only.");
+  }
   const cp = (await import("child_process")) as unknown as {
     exec: (cmd: string, cb: (err: Error | null, stdout: string, stderr: string) => void) => void;
   };
@@ -75,11 +78,13 @@ export async function verifySha256(bytes: Uint8Array, expectedHex: string): Prom
     copy.set(bytes);
     const digest = new Uint8Array(await subtle.digest("SHA-256", copy.buffer));
     actual = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
-  } else {
+  } else if (Platform.isDesktop) {
     const nodeCrypto = (await import("crypto")) as unknown as {
       createHash(alg: string): { update(data: Uint8Array): { digest(enc: "hex"): string } };
     };
     actual = nodeCrypto.createHash("sha256").update(bytes).digest("hex");
+  } else {
+    return false;
   }
   return actual === normalized;
 }
@@ -90,6 +95,9 @@ async function downloadFile(
   onProgress?: (pct: number) => void,
   expectedSha256?: string,
 ): Promise<void> {
+  if (!Platform.isDesktop) {
+    throw new Error("Auto-install is desktop-only.");
+  }
   const fs = (await import("fs")) as unknown as {
     mkdirSync(dir: string, o?: { recursive?: boolean }): void;
     writeFileSync(p: string, data: Uint8Array): void;
@@ -117,6 +125,9 @@ async function downloadFile(
 }
 
 async function findWhisperServer(root: string): Promise<string> {
+  if (!Platform.isDesktop) {
+    throw new Error("Auto-install is desktop-only.");
+  }
   const fs = (await import("fs")) as unknown as {
     existsSync(p: string): boolean;
     readdirSync(p: string): string[];

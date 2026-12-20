@@ -44,7 +44,6 @@ import {
   type SttErrorCode,
   type SttPreference,
 } from "./speechToText";
-import { transcribeWithWasm } from "./wasmWhisper";
 import { transcribeWithVosk } from "./voskStt";
 import { ensureSttServerRunning } from "./sttServer";
 import {
@@ -799,15 +798,12 @@ export class AiAskChat {
       sttUrl?: string;
       sttModel?: string;
       sttApiKey?: string;
-      sttWasmEnabled?: boolean;
-      sttWasmModel?: string;
       sttEngine?: SttPreference;
     };
     const local = hasLocalStt(opts);
-    const wasm = opts.sttWasmEnabled === true;
     const engine = pickSttEngine({
       preference: opts.sttEngine,
-      hasWasm: wasm,
+      hasWasm: false,
       hasLocalStt: local,
     });
     if (!engine) {
@@ -829,8 +825,8 @@ export class AiAskChat {
           onError: (code) => {
             this.speechSession = null;
             const fatal = isFatalSpeechErrorCode(code);
-            // Web Speech dies with `network` in Electron — try WASM/local if available.
-            if (fatal && (wasm || local)) {
+            // Web Speech dies with `network` in Electron — fall back to local server.
+            if (fatal && local) {
               this.speechState = "idle";
               void this.startLocalRecording();
               return;
@@ -893,10 +889,8 @@ export class AiAskChat {
         voskLang?: "ru" | "en";
         voskModelPath?: string;
         voskModelUrl?: string;
-        sttWasmEnabled?: boolean;
-        sttWasmModel?: string;
       };
-      // Vosk (offline WASM) → local whisper-server → WASM Whisper.
+      // Vosk (offline WASM) → local whisper-server.
       let text = "";
       let lastErr: string | undefined;
 
@@ -939,20 +933,6 @@ export class AiAskChat {
             apiKey: (opts.sttApiKey || "").trim() || undefined,
             model: (opts.sttModel || "").trim() || "whisper-1",
             langIso: detectSpeechLangIso(get(locale)),
-          });
-        } catch (e) {
-          lastErr = lastErr || errorMessage(e);
-          text = "";
-        }
-      }
-
-      if (!text && opts.sttWasmEnabled === true) {
-        try {
-          text = await transcribeWithWasm({
-            blob,
-            model: opts.sttWasmModel || "Xenova/whisper-tiny",
-            langIso: detectSpeechLangIso(get(locale)),
-            onProgress: (status) => this.setStatus(status, "busy"),
           });
         } catch (e) {
           lastErr = lastErr || errorMessage(e);
@@ -1638,7 +1618,9 @@ export class AiAskChat {
     // Model label goes ABOVE the messages field, not inside the bubble
     this.refreshModelCaption();
     this.liveToolsEl = null;
-    const row = el.createDiv({ cls: "ai-ask-msg ai-ask-msg--assistant" });
+    const row = el.createDiv({
+      cls: "ai-ask-msg ai-ask-msg--assistant is-streaming-row",
+    });
     const avatar = row.createDiv({ cls: "ai-ask-msg-avatar" });
     avatar.createSpan({ text: "✨" });
     const col = row.createDiv({ cls: "ai-ask-msg-col" });
@@ -1673,7 +1655,9 @@ export class AiAskChat {
     toolResults?: string[],
     msgIndex?: number,
   ): void {
-    const row = host.createDiv({ cls: `ai-ask-msg ai-ask-msg--${role}` });
+    const row = host.createDiv({
+      cls: `ai-ask-msg ai-ask-msg--${role}${streaming ? " is-streaming-row" : ""}`,
+    });
     const avatar = row.createDiv({ cls: "ai-ask-msg-avatar" });
     avatar.createSpan({ text: role === "user" ? "👤" : "✨" });
 
@@ -2222,6 +2206,7 @@ export class AiAskChat {
         if (thinkBlock) return;
         const body = this.streamBodyEl;
         if (!body) return;
+        body.addClass("has-thinking");
         body.empty();
         thinkBlock = body.createDiv({ cls: "ai-ask-thinking" });
         const head = thinkBlock.createDiv({

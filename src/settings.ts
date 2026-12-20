@@ -275,10 +275,6 @@ export interface ISettings {
   voskModelUrl: string;
   /** Optional local path to vosk-model-*.zip on desktop. */
   voskModelPath: string;
-  /** In-plugin WASM Whisper (transformers.js) — offline after first model download. */
-  sttWasmEnabled: boolean;
-  /** WASM Whisper model id. */
-  sttWasmModel: string;
   /** Path to whisper.cpp `whisper-server` binary (desktop voice helper). */
   sttServerBin: string;
   /** Path to ggml model for whisper-server. */
@@ -476,8 +472,6 @@ export const defaultSettings = Object.freeze({
   voskLang: "ru",
   voskModelUrl: "",
   voskModelPath: "",
-  sttWasmEnabled: false,
-  sttWasmModel: "Xenova/whisper-tiny",
   sttServerBin: "",
   sttServerModel: "",
   sttServerHost: "127.0.0.1",
@@ -3123,37 +3117,8 @@ export class CalendarSettingsTab extends PluginSettingTab {
         });
     }
 
-    // Engine: WASM Whisper (experimental) vs local whisper.cpp.
-    new Setting(voice)
-      .setName(tRaw("settings.ai.sttWasmEnabled"))
-      .setDesc(tRaw("settings.ai.sttWasmEnabledDesc"))
-      .addToggle((toggle) => {
-        toggle
-          .setValue(this.plugin.options.sttWasmEnabled === true)
-          .onChange(async (value) => {
-            await this.plugin.writeOptions({ sttWasmEnabled: value });
-            this.render();
-          });
-      });
-
-    const wasmOn = this.plugin.options.sttWasmEnabled === true;
-
-    if (wasmOn) {
-      // WASM mode: one field only.
-      new Setting(voice)
-        .setName(tRaw("settings.ai.sttWasmModel"))
-        .setDesc(tRaw("settings.ai.sttWasmModelDesc"))
-        .addDropdown((dropdown) => {
-          dropdown.addOption("Xenova/whisper-tiny", "tiny (~40 MB)");
-          dropdown.addOption("Xenova/whisper-base", "base (~80 MB)");
-          dropdown.addOption("Xenova/whisper-small", "small (~250 MB)");
-          dropdown.setValue(this.plugin.options.sttWasmModel || "Xenova/whisper-tiny");
-          dropdown.onChange(async (value) => {
-            await this.plugin.writeOptions({ sttWasmModel: value });
-          });
-        });
-    } else {
-      // Local whisper.cpp mode: install + server controls only.
+    // Local whisper.cpp mode: install + server controls.
+    {
       new Setting(voice)
         .setName(tRaw("settings.ai.sttHelpTitle"))
         .setDesc(tRaw("settings.ai.sttHelpBody"));
