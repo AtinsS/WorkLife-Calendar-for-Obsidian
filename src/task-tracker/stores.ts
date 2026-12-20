@@ -378,12 +378,13 @@ export function reloadTaskStores(plugin: CalendarPlugin): void {
 }
 
 export function addTask(
-  taskData: Omit<ITask, "id" | "createdAt" | "updatedAt">
+  taskData: Omit<ITask, "id" | "createdAt" | "updatedAt">,
+  opts?: { id?: string }
 ): ITask {
   const now = Date.now();
   const task: ITask = {
     ...taskData,
-    id: generateId(),
+    id: opts?.id || generateId(),
     createdAt: now,
     updatedAt: now,
   };
@@ -833,6 +834,7 @@ export function createNextRecurringInstance(taskId: string): void {
   const rootId = seriesRootId(currentTasks, task);
   if (seriesHasDate(currentTasks, rootId, newDateUID, task.title)) return;
 
+  const ymd = nextDate.format("YYYY-MM-DD");
   const created = addTask({
     title: task.title,
     description: task.description,
@@ -860,7 +862,7 @@ export function createNextRecurringInstance(taskId: string): void {
     kind: task.kind,
     workoutLocation: task.workoutLocation,
     workoutDayKey: task.workoutDayKey,
-  });
+  }, { id: `rec-${rootId}-${ymd}` });
 
   // Carry exercise checklist onto the new session.
   const parentChecklist = getChecklistForTask(task.id);
@@ -978,7 +980,7 @@ export function generateMonthlyRecurringTasks(taskId: string): void {
       kind: task.kind,
       workoutLocation: task.workoutLocation,
       workoutDayKey: task.workoutDayKey,
-    });
+    }, { id: `rec-${rootId}-${nextDate.format("YYYY-MM-DD")}` });
     created++;
 
     currentDate = nextDate;

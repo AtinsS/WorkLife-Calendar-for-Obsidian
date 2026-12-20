@@ -47,9 +47,15 @@ export const RECORD_COLLECTIONS = [
 ] as const;
 export type RecordCollectionName = (typeof RECORD_COLLECTIONS)[number];
 
-/** Union-by-id collections (no deletion channel). */
+/** Union-by-id collections (also support tombstones via removedIds). */
 export const UNION_COLLECTIONS = ["customEvents", "expenseCategories", "manualIncomes"] as const;
 export type UnionCollectionName = (typeof UNION_COLLECTIONS)[number];
+
+export type AnyCollectionName = RecordCollectionName | UnionCollectionName;
+
+/** Logical sync modules (git-like revision units — only changed modules travel). */
+export const SYNC_MODULES = ["tasks", "habits", "finance", "events"] as const;
+export type SyncModuleName = (typeof SYNC_MODULES)[number];
 
 export const SYNC_SCHEMA = 1;
 
@@ -65,8 +71,8 @@ export interface SyncState {
   tombstones: Tombstone[];
 }
 
-/** Explicit deletions pushed along with the state (record collections only). */
-export type RemovedIds = Partial<Record<RecordCollectionName, string[]>>;
+/** Explicit deletions pushed along with the state (record + union collections). */
+export type RemovedIds = Partial<Record<AnyCollectionName, string[]>>;
 
 export interface SyncRequestBody {
   schema: number;
@@ -80,6 +86,60 @@ export interface SyncResponseBody {
   schema: number;
   /** Fully merged state — the client MUST adopt it as its new local baseline. */
   state: SyncState;
+  generatedAt: number;
+}
+
+/** Lightweight revision map (git-like HEAD per module + notes). */
+export interface SyncManifestRevs {
+  tasks: string;
+  habits: string;
+  finance: string;
+  events: string;
+  notes: string;
+}
+
+export interface SyncManifestResponse {
+  ok: true;
+  schema: typeof SYNC_SCHEMA;
+  revs: SyncManifestRevs;
+  generatedAt: number;
+}
+
+/** Partial push of ONLY locally changed records/months/tombstones. */
+export interface DeltaSyncPush {
+  records?: Partial<Record<RecordCollectionName, WireRecord[]>>;
+  unions?: Partial<Record<UnionCollectionName, WireRecord[]>>;
+  incomeCategories?: string[];
+  financeMonths?: Record<string, Record<string, unknown>>;
+  tombstones?: Tombstone[];
+}
+
+export interface DeltaSyncRequest {
+  schema: number;
+  /** Client's last known server rev per module (empty/missing = full bootstrap). */
+  sinceRevs?: Partial<Record<SyncModuleName, string>>;
+  /** Idempotency key: retries with the same batchId return the cached response. */
+  batchId?: string;
+  push?: DeltaSyncPush;
+  removedIds?: RemovedIds;
+}
+
+export interface DeltaSyncModulePayload {
+  records?: Partial<Record<RecordCollectionName, WireRecord[]>>;
+  unions?: Partial<Record<UnionCollectionName, WireRecord[]>>;
+  incomeCategories?: string[];
+  financeMonths?: Record<string, Record<string, unknown>>;
+  tombstones?: Tombstone[];
+}
+
+export interface DeltaSyncResponse {
+  ok: true;
+  schema: typeof SYNC_SCHEMA;
+  revs: Record<SyncModuleName, string>;
+  /** Modules omitted when unchanged or already converged by the client's push. */
+  modules: Partial<Record<SyncModuleName, DeltaSyncModulePayload>>;
+  /** True when neither side changed any module (no-op fast path). */
+  unchanged?: boolean;
   generatedAt: number;
 }
 
@@ -98,8 +158,10 @@ export interface LanErrorResponse {
 
 export const LAN_PREFIX = "/wl-sync/v1";
 export const LAN_PATH_HELLO = `${LAN_PREFIX}/hello`;
+export const LAN_PATH_MANIFEST = `${LAN_PREFIX}/manifest`;
 export const LAN_PATH_STATE = `${LAN_PREFIX}/state`;
 export const LAN_PATH_SYNC = `${LAN_PREFIX}/sync`;
+export const LAN_PATH_SYNC_DELTA = `${LAN_PREFIX}/sync-delta`;
 /** Notes (vault .md files) — list / read / write / delete. */
 export const LAN_PATH_NOTES = `${LAN_PREFIX}/notes`;
 export const LAN_PATH_NOTE_CONTENT = `${LAN_PREFIX}/notes/content`;
@@ -119,6 +181,10 @@ export interface NoteMeta {
 export interface NoteListResponse {
   ok: true;
   notes: NoteMeta[];
+  /** Manifest revision hash — lets clients skip re-listing when unchanged. */
+  notesRev?: string;
+  /** True when client's `?since=` matched the current manifest revision. */
+  unchanged?: boolean;
 }
 
 export interface NoteContentResponse {

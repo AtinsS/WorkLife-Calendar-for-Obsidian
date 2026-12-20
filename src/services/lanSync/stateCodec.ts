@@ -42,6 +42,7 @@ import {
 } from "../../finance/financialAnalyticsStorage";
 import {
   emptyState,
+  type SyncModuleName,
   type SyncState,
   type Tombstone,
   type WireRecord,
@@ -81,6 +82,14 @@ export interface StoreWriteResult {
   reload: boolean;
 }
 
+export interface ApplyStateOptions {
+  /**
+   * Restrict writes & calendar-data/ flushes to ONLY the listed modules.
+   * When omitted, all four modules are written (v1 compatibility).
+   */
+  changedModules?: ReadonlySet<SyncModuleName> | readonly SyncModuleName[];
+}
+
 /**
  * Apply a merged wire state to the plugin stores (and let their debounced
  * saves persist to calendar-data/).
@@ -88,41 +97,62 @@ export interface StoreWriteResult {
 export async function applyStateToStores(
   state: SyncState,
   plugin: CalendarPlugin,
+  opts?: ApplyStateOptions,
 ): Promise<StoreWriteResult> {
-  tasks.set((state.records.tasks ?? []) as unknown as ITask[]);
-  projects.set((state.records.projects ?? []) as unknown as IProject[]);
-  timeLogs.set((state.records.timeLogs ?? []) as unknown as TimeLog[]);
-  checklists.set((state.records.checklists ?? []) as unknown as IChecklistItem[]);
-  kanbanBoards.set((state.records.kanbanBoards ?? []) as unknown as IKanbanBoard[]);
-  habits.set((state.records.habits ?? []) as unknown as IHabit[]);
-  habitLogs.set((state.records.habitLogs ?? []) as unknown as IHabitLog[]);
+  const allow = (mod: SyncModuleName): boolean => {
+    if (!opts?.changedModules) return true;
+    if (opts.changedModules instanceof Set) return opts.changedModules.has(mod);
+    return (opts.changedModules as readonly SyncModuleName[]).includes(mod);
+  };
 
-  immediateTaskSave();
-  immediateHabitSave();
+  let wroteAny = false;
 
-  customEventsStore.set((state.unions.customEvents ?? []) as unknown as ICustomEvent[]);
-  await saveCustomEvents(plugin, get(customEventsStore));
+  if (allow("tasks")) {
+    tasks.set((state.records.tasks ?? []) as unknown as ITask[]);
+    projects.set((state.records.projects ?? []) as unknown as IProject[]);
+    timeLogs.set((state.records.timeLogs ?? []) as unknown as TimeLog[]);
+    checklists.set((state.records.checklists ?? []) as unknown as IChecklistItem[]);
+    kanbanBoards.set((state.records.kanbanBoards ?? []) as unknown as IKanbanBoard[]);
+    immediateTaskSave();
+    wroteAny = true;
+  }
 
-  const fd = get(financeData) ?? {};
-  const nextFinance: Record<string, unknown> = {};
-  // keep non-month extras (e.g. _archive) from the live module
-  for (const [k, v] of Object.entries(fd)) if (k.startsWith("_")) nextFinance[k] = v;
-  for (const [k, v] of Object.entries(state.financeMonths ?? {})) nextFinance[k] = v;
-  financeData.set(nextFinance as never);
-  await immediateFinanceSave();
-  saveCustomExpenseCategories(
-    (state.unions.expenseCategories ?? []) as unknown as ExpenseCategoryDef[],
-  );
+  if (allow("habits")) {
+    habits.set((state.records.habits ?? []) as unknown as IHabit[]);
+    habitLogs.set((state.records.habitLogs ?? []) as unknown as IHabitLog[]);
+    immediateHabitSave();
+    wroteAny = true;
+  }
 
-  const fa = get(financialAnalyticsData);
-  financialAnalyticsData.set({
-    ...fa,
-    manualIncomeSources: (state.unions.manualIncomes ?? []) as unknown as ManualIncomeSource[],
-    incomeCategories: state.incomeCategories ?? [],
-  });
-  await immediateAnalyticsSave();
+  if (allow("events")) {
+    customEventsStore.set((state.unions.customEvents ?? []) as unknown as ICustomEvent[]);
+    await saveCustomEvents(plugin, get(customEventsStore));
+    wroteAny = true;
+  }
 
-  return { reload: true };
+  if (allow("finance")) {
+    const fd = get(financeData) ?? {};
+    const nextFinance: Record<string, unknown> = {};
+    // keep non-month extras (e.g. _archive) from the live module
+    for (const [k, v] of Object.entries(fd)) if (k.startsWith("_")) nextFinance[k] = v;
+    for (const [k, v] of Object.entries(state.financeMonths ?? {})) nextFinance[k] = v;
+    financeData.set(nextFinance as never);
+    await immediateFinanceSave();
+    saveCustomExpenseCategories(
+      (state.unions.expenseCategories ?? []) as unknown as ExpenseCategoryDef[],
+    );
+
+    const fa = get(financialAnalyticsData);
+    financialAnalyticsData.set({
+      ...fa,
+      manualIncomeSources: (state.unions.manualIncomes ?? []) as unknown as ManualIncomeSource[],
+      incomeCategories: state.incomeCategories ?? [],
+    });
+    await immediateAnalyticsSave();
+    wroteAny = true;
+  }
+
+  return { reload: wroteAny };
 }
 
 /**

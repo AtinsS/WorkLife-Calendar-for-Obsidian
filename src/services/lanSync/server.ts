@@ -18,11 +18,13 @@ import type CalendarPlugin from "../../main";
 import { Platform, TFile } from "obsidian";
 import {
   LAN_PATH_HELLO,
+  LAN_PATH_MANIFEST,
   LAN_PATH_NOTES_BATCH,
   LAN_PATH_NOTE_CONTENT,
   LAN_PATH_NOTES,
   LAN_PATH_STATE,
   LAN_PATH_SYNC,
+  LAN_PATH_SYNC_DELTA,
   NOTE_BATCH_LIMIT,
   RECORD_COLLECTIONS,
   RECORD_TS,
@@ -32,6 +34,8 @@ import {
   normalizeNotePath,
   noteContentHash,
   tokenMatches,
+  type DeltaSyncRequest,
+  type DeltaSyncResponse,
   type HelloResponse,
   type LanErrorResponse,
   type NoteBatchEntry,
@@ -41,6 +45,7 @@ import {
   type NoteListResponse,
   type NoteMeta,
   type RemovedIds,
+  type SyncManifestResponse,
   type SyncRequestBody,
   type SyncResponseBody,
   type SyncState,
@@ -53,7 +58,19 @@ import {
   pruneTombstones,
   unionTombstones,
 } from "./recordMerge";
+import { hashValue, mergeDeltaPush, moduleRevs } from "./deltaSync";
 import { readStateFromStores, applyStateToStores } from "./stateCodec";
+import {
+  tasks,
+  projects,
+  timeLogs,
+  checklists,
+  kanbanBoards,
+} from "../../task-tracker/stores";
+import { habits, habitLogs } from "../../habit-tracker/stores";
+import { financeData } from "../../finance/storage";
+import { financialAnalyticsData } from "../../finance/financialAnalyticsStorage";
+import { customEventsStore } from "../customEvents";
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MB — full state of a big vault
 
@@ -163,6 +180,7 @@ export class LanSyncServer {
   }
 
   stop(): void {
+    this.detachWatchers();
     if (this.server) {
       try {
         this.server.close();
@@ -200,6 +218,21 @@ export class LanSyncServer {
         return;
       }
 
+      if (method === "GET" && url === LAN_PATH_MANIFEST) {
+        this.ensureWatchers();
+        const body: SyncManifestResponse = {
+          ok: true,
+          schema: SYNC_SCHEMA,
+          revs: {
+            ...this.getDomainRevs(),
+            notes: await this.getNotesRev(),
+          },
+          generatedAt: Date.now(),
+        };
+        this.send(res, 200, body);
+        return;
+      }
+
       if (method === "GET" && url === LAN_PATH_STATE) {
         const state = this.snapshot();
         const body: SyncResponseBody = {
@@ -208,6 +241,40 @@ export class LanSyncServer {
           generatedAt: Date.now(),
         };
         this.send(res, 200, body);
+        return;
+      }
+
+      if (method === "POST" && url === LAN_PATH_SYNC_DELTA) {
+        const raw = await this.readBody(req);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          this.send(res, 400, { ok: false, error: "invalid json" } satisfies LanErrorResponse);
+          return;
+        }
+        const body = parsed as DeltaSyncRequest;
+        if (!body || body.schema !== SYNC_SCHEMA) {
+          this.send(res, 400, { ok: false, error: "invalid schema" } satisfies LanErrorResponse);
+          return;
+        }
+        if (body.batchId) {
+          const cached = this.deltaCache.get(body.batchId);
+          if (cached) {
+            this.send(res, 200, cached);
+            return;
+          }
+        }
+        const result = await this.syncDelta(body);
+        this.status.lastSyncAt = Date.now();
+        if (body.batchId) {
+          this.deltaCache.set(body.batchId, result);
+          if (this.deltaCache.size > 64) {
+            const oldest = this.deltaCache.keys().next().value;
+            if (oldest !== undefined) this.deltaCache.delete(oldest);
+          }
+        }
+        this.send(res, 200, result);
         return;
       }
 
@@ -233,7 +300,17 @@ export class LanSyncServer {
 
       // ── notes (vault .md files) ──
       if (method === "GET" && url === LAN_PATH_NOTES) {
-        const body: NoteListResponse = { ok: true, notes: await this.listNotes() };
+        this.ensureWatchers();
+        const since =
+          new URL(req.url ?? "", "http://x").searchParams.get("since") ??
+          (Array.isArray(req.headers["if-none-match"])
+            ? req.headers["if-none-match"][0]
+            : req.headers["if-none-match"]);
+        const { notes, notesRev } = await this.getNotesManifest();
+        const body: NoteListResponse =
+          since && since === notesRev
+            ? { ok: true, notes: [], notesRev, unchanged: true }
+            : { ok: true, notes, notesRev };
         this.send(res, 200, body);
         return;
       }
@@ -311,12 +388,15 @@ export class LanSyncServer {
             }
           }
           const note = await this.writeNote(notePath, content);
+          this.notesDirty = true;
           const body: NoteContentResponse = { ok: true, ...note };
           this.send(res, 200, body);
           return;
         }
         if (method === "DELETE") {
           const removed = await this.deleteNote(notePath);
+          this.notesDirty = true;
+          this.noteHashes.delete(notePath);
           this.send(res, removed ? 200 : 404, removed ? { ok: true } : { ok: false, error: "not found" });
           return;
         }
@@ -383,6 +463,8 @@ export class LanSyncServer {
     // round — that would feed Syncthing conflict cycles)
     this.tombstones = merged.tombstones;
     this.baseIndex = buildBaseIndex(merged.state);
+    this.cachedRevs = moduleRevs(merged.state, merged.tombstones);
+    this.storeDirty = false;
     this.saveBookkeeping();
 
     const body2: SyncResponseBody = {
@@ -391,6 +473,155 @@ export class LanSyncServer {
       generatedAt: now,
     };
     return body2;
+  }
+
+  /** Git-like delta sync round: selective merge, selective write, minimal response. */
+  private async syncDelta(body: DeltaSyncRequest): Promise<DeltaSyncResponse> {
+    this.ensureWatchers();
+    const now = Date.now();
+    const ours = this.snapshot();
+    const merged = mergeDeltaPush({
+      ours,
+      push: body.push,
+      removedIds: body.removedIds,
+      tombstones: this.tombstones,
+      baseIndex: this.baseIndex,
+      sinceRevs: body.sinceRevs,
+      now,
+    });
+
+    if (merged.changedModules.size > 0) {
+      await applyStateToStores(merged.state, this.plugin, {
+        changedModules: merged.changedModules,
+      });
+      this.baseIndex = buildBaseIndex(merged.state);
+    }
+
+    this.tombstones = merged.tombstones;
+    this.cachedRevs = merged.revs;
+    this.storeDirty = false;
+    if (merged.changedModules.size > 0 || merged.unchanged === false) {
+      this.saveBookkeeping();
+    }
+
+    return {
+      ok: true,
+      schema: SYNC_SCHEMA,
+      revs: merged.revs,
+      modules: merged.modulesToSend,
+      unchanged: merged.unchanged,
+      generatedAt: now,
+    };
+  }
+
+  // ── lazy store / vault dirty watchers (O(1) GET /manifest when idle) ──
+
+  private storeDirty = true;
+  private cachedRevs: ReturnType<typeof moduleRevs> | null = null;
+  private notesDirty = true;
+  private cachedNotesRev = "";
+  private cachedNotesManifest: NoteMeta[] = [];
+  private watchersAttached = false;
+  private storeUnsubs: Array<() => void> = [];
+  private vaultEventRefs: Array<unknown> = [];
+  private deltaCache = new Map<string, DeltaSyncResponse>();
+
+  private ensureWatchers(): void {
+    if (this.watchersAttached) return;
+    this.watchersAttached = true;
+    const markDirty = () => {
+      this.storeDirty = true;
+    };
+    const stores = [
+      tasks,
+      projects,
+      timeLogs,
+      checklists,
+      kanbanBoards,
+      habits,
+      habitLogs,
+      financeData,
+      financialAnalyticsData,
+      customEventsStore,
+    ];
+    for (const s of stores) {
+      let first = true;
+      try {
+        const unsub = s.subscribe(() => {
+          if (first) {
+            first = false;
+            return;
+          }
+          markDirty();
+        });
+        this.storeUnsubs.push(unsub);
+      } catch {
+        /* ignore in test doubles */
+      }
+    }
+    const onVaultChange = () => {
+      this.notesDirty = true;
+    };
+    try {
+      const vault = this.plugin.app.vault as unknown as {
+        on?: (name: string, cb: () => void) => unknown;
+        offref?: (ref: unknown) => void;
+      };
+      for (const ev of ["create", "modify", "delete", "rename"]) {
+        const ref = vault.on?.(ev, onVaultChange);
+        if (ref) this.vaultEventRefs.push(ref);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private detachWatchers(): void {
+    this.watchersAttached = false;
+    for (const unsub of this.storeUnsubs) {
+      try {
+        unsub();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.storeUnsubs = [];
+    try {
+      const vault = this.plugin.app.vault as unknown as {
+        offref?: (ref: unknown) => void;
+      };
+      for (const ref of this.vaultEventRefs) {
+        vault.offref?.(ref);
+      }
+    } catch {
+      /* ignore */
+    }
+    this.vaultEventRefs = [];
+  }
+
+  private getDomainRevs(): ReturnType<typeof moduleRevs> {
+    if (!this.storeDirty && this.cachedRevs) return this.cachedRevs;
+    const snap = this.snapshot();
+    this.cachedRevs = moduleRevs(snap, this.tombstones);
+    this.storeDirty = false;
+    return this.cachedRevs;
+  }
+
+  private async getNotesManifest(): Promise<{ notes: NoteMeta[]; notesRev: string }> {
+    if (!this.notesDirty && this.cachedNotesRev) {
+      return { notes: this.cachedNotesManifest, notesRev: this.cachedNotesRev };
+    }
+    const notes = await this.listNotes();
+    const notesRev = hashValue(notes.map((n) => `${n.path}\0${n.hash ?? `${n.mtime}:${n.size}`}`).join("\n"));
+    this.cachedNotesManifest = notes;
+    this.cachedNotesRev = notesRev;
+    this.notesDirty = false;
+    return { notes, notesRev };
+  }
+
+  private async getNotesRev(): Promise<string> {
+    const { notesRev } = await this.getNotesManifest();
+    return notesRev;
   }
 
   /** Full state snapshot (+ tombstones kept by the server). */
