@@ -1,14 +1,24 @@
 import {
   defaultInstallDir,
   defaultSttUrl,
+  verifySha256,
   WHISPER_MODELS,
+  WHISPER_WIN_X64_SHA256,
   WHISPER_WIN_X64_ZIP,
 } from "../sttInstall";
 
 describe("whisper install catalog", () => {
-  it("points at ggml-org/whisper.cpp Windows x64 release", () => {
+  it("points at ggml-org/whisper.cpp Windows x64 release with pinned sha256", () => {
     expect(WHISPER_WIN_X64_ZIP).toContain("github.com/ggml-org/whisper.cpp/releases/download/");
     expect(WHISPER_WIN_X64_ZIP).toMatch(/whisper-bin-x64\.zip$/);
+    expect(WHISPER_WIN_X64_SHA256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("verifies sha256 digests accurately", async () => {
+    // SHA-256("abc")
+    const abcHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    expect(await verifySha256(new TextEncoder().encode("abc"), abcHash)).toBe(true);
+    expect(await verifySha256(new TextEncoder().encode("abd"), abcHash)).toBe(false);
   });
 
   it("lists tiny/base/small models on Hugging Face", () => {

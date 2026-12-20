@@ -8,9 +8,11 @@ describe("extractPageTitle", () => {
 });
 
 describe("isFetchablePageUrl", () => {
-  it("accepts http(s) pages", () => {
+  it("accepts public http(s) pages", () => {
     expect(isFetchablePageUrl("https://example.com/a")).toBe(true);
     expect(isFetchablePageUrl("http://example.com")).toBe(true);
+    expect(isFetchablePageUrl("https://example.com:443/docs?q=1")).toBe(true);
+    expect(isFetchablePageUrl("http://example.com:80/page")).toBe(true);
   });
 
   it("rejects binaries and non-http", () => {
@@ -18,6 +20,26 @@ describe("isFetchablePageUrl", () => {
     expect(isFetchablePageUrl("https://x.com/img.png")).toBe(false);
     expect(isFetchablePageUrl("file:///tmp/a.html")).toBe(false);
     expect(isFetchablePageUrl("")).toBe(false);
+  });
+
+  it("blocks localhost, private/reserved IPs, internal hosts, and non-standard ports (SSRF)", () => {
+    expect(isFetchablePageUrl("http://localhost:11434/api/tags")).toBe(false);
+    expect(isFetchablePageUrl("http://localhost./")).toBe(false);
+    expect(isFetchablePageUrl("http://sub.local/")).toBe(false);
+    expect(isFetchablePageUrl("http://router/")).toBe(false);
+    expect(isFetchablePageUrl("http://127.0.0.1:8080/")).toBe(false);
+    expect(isFetchablePageUrl("http://2130706433/")).toBe(false); // decimal 127.0.0.1
+    expect(isFetchablePageUrl("http://10.0.0.1/")).toBe(false);
+    expect(isFetchablePageUrl("http://172.16.0.1/")).toBe(false);
+    expect(isFetchablePageUrl("http://192.168.1.1/")).toBe(false);
+    expect(isFetchablePageUrl("http://169.254.169.254/latest/meta-data")).toBe(false);
+    expect(isFetchablePageUrl("http://100.64.0.1/")).toBe(false);
+    expect(isFetchablePageUrl("http://[::1]/")).toBe(false);
+    expect(isFetchablePageUrl("http://[fe80::1]/")).toBe(false);
+    expect(isFetchablePageUrl("http://[fc00::1]/")).toBe(false);
+    expect(isFetchablePageUrl("http://[::ffff:127.0.0.1]/")).toBe(false);
+    expect(isFetchablePageUrl("http://example.com:8080/admin")).toBe(false);
+    expect(isFetchablePageUrl("http://example.com:27123/wl-sync/v1/state")).toBe(false);
   });
 });
 

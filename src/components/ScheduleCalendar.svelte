@@ -1097,7 +1097,7 @@
     if (!task) {
       // Select-mirror / provisional event while stretching a new task:
       // show the time range instead of a bare "?".
-      const label = eventTimeLabel(event) || event.title || "";
+      const label = escapeHtml(eventTimeLabel(event) || event.title || "");
       return {
         html: `<div class="sch-event sch-event-compact"><span class="sch-event-title">${label}</span></div>`,
       };
@@ -1114,7 +1114,7 @@
         html: `
           <div class="sch-event sch-event-compact sch-event-deadline">
             <span class="sch-deadline-icon">&#9200;</span>
-            <span class="sch-event-title">${event.title}</span>
+            <span class="sch-event-title">${escapeHtml(event.title || "")}</span>
           </div>
         `,
       };
@@ -1133,10 +1133,10 @@
         : task.status === "failed" ? "✕"
         : "";
       const statusClass = `sch-inline-${task.status}`;
-      const timeHtml = displayTime ? `<span class="sch-inline-time">${displayTime}</span>` : "";
+      const timeHtml = displayTime ? `<span class="sch-inline-time">${escapeHtml(displayTime)}</span>` : "";
       const statusHtml = statusIcon ? `<span class="sch-inline-status ${statusClass}">${statusIcon}</span>` : "";
       return {
-        html: `<div class="sch-event-inline">${timeHtml}${statusHtml}<span class="sch-inline-title">${event.title}</span></div>`,
+        html: `<div class="sch-event-inline">${timeHtml}${statusHtml}<span class="sch-inline-title">${escapeHtml(event.title || "")}</span></div>`,
       };
     }
 
@@ -1213,7 +1213,7 @@
         else if (diffDays === 0) dlLabel = tRaw("schedule.today");
         else if (diffDays === 1) dlLabel = tRaw("schedule.tomorrow");
         else dlLabel = `${diffDays}${tRaw("schedule.days")}`;
-        if (task.deadlineTime) dlLabel += ` ${task.deadlineTime}`;
+        if (task.deadlineTime) dlLabel += ` ${escapeHtml(task.deadlineTime)}`;
         const isOverdue = diffDays < 0;
         deadlineHtml = `<span class="sch-deadline sch-deadline-transparent ${isOverdue ? "sch-deadline-overdue" : ""}" title="${tRaw("components.showInCalendar")}" data-deadline-date="${y}-${m}-${d}" style="cursor:pointer">${dlLabel}</span>`;
       }
@@ -1251,15 +1251,15 @@
 
     const descriptionHtml =
       showDescription && task.description
-        ? `<span class="sch-event-description">${task.description}</span>`
+        ? `<span class="sch-event-description">${escapeHtml(task.description)}</span>`
         : "";
 
     return {
       html: `
         <div class="sch-event sch-event-compact">
           <div class="sch-event-header">
-            ${displayTime ? `<span class="sch-event-time${overdueHtml ? " sch-time-overdue" : ""}">${displayTime}</span>` : ""}
-            <span class="sch-event-title">${event.title}</span>
+            ${displayTime ? `<span class="sch-event-time${overdueHtml ? " sch-time-overdue" : ""}">${escapeHtml(displayTime)}</span>` : ""}
+            <span class="sch-event-title">${escapeHtml(event.title || "")}</span>
           </div>
           <div class="sch-event-badges">
             ${statusHtml}

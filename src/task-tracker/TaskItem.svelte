@@ -8,6 +8,8 @@
   import { get } from "svelte/store";
   import { getActiveTimer, formatDuration, formatEstimate } from "./TimerManager";
   import { t } from "../i18n";
+  import { locale } from "../i18n";
+  import moment from "moment";
 
   export let task: ITask;
   export let appInstance: App;
@@ -41,6 +43,16 @@
   $: checklistDone = taskChecklistItems.filter((c) => c.checked).length;
   $: checklistTotal = taskChecklistItems.length;
   $: taskProject = task.projectId ? $projects.find((p) => p.id === task.projectId) : null;
+  $: dateChipLabel = (() => {
+    if (!task.dateUID) return "";
+    const m = task.dateUID.match(/^day-(\d{4}-\d{2}-\d{2})/);
+    if (!m) return "";
+    const today = moment().format("YYYY-MM-DD");
+    if (m[1] === today) return $t("tasks.panel.today");
+    const dt = moment(m[1], "YYYY-MM-DD", true);
+    if (!dt.isValid()) return "";
+    return $locale === "ru" ? dt.format("D MMM") : dt.format("MMM D");
+  })();
   let showChecklist = false;
   let newChecklistTitle = "";
   let showDescription = false;
@@ -270,17 +282,12 @@
 
   function closeActionsMenu() {
     showActionsMenu = false;
-    // Sweep EVERYWHERE, not just this component's reference: menus are appended to
-    // document.body and outlive their TaskItem (re-filter/unmount while open). An
-    // orphaned menu blocked cleanup of later ones and each open stacked one more
-    // menu on screen ("the more you click, the wider the menu gets").
     document
       .querySelectorAll(".task-actions-menu, .sch-ctx-overlay")
       .forEach((n) => n.remove());
   }
 
   onDestroy(() => {
-    // Component can die while its floating menu is open (task list re-filters).
     document
       .querySelectorAll(".task-actions-menu, .sch-ctx-overlay")
       .forEach((n) => n.remove());
@@ -297,22 +304,33 @@
   draggable={!isMobile}
   role="listitem"
   aria-label={task.title}
-  style="--task-color: {task.projectId ? ($projects.find(p => p.id === task.projectId)?.color || 'var(--mcp-accent)') : 'var(--mcp-accent)'}"
+  style="--task-color: {taskProject?.color || 'var(--mcp-accent)'}; --pc: {taskProject?.color || 'var(--mcp-accent)'}"
   on:dragstart
   on:contextmenu={openContextMenu}
 >
   <div class="task-item-row-main">
-    <button class="task-status-btn status-{task.status}" disabled={task.status === "done" || task.status === "failed"} on:click|stopPropagation={() => { if (task.status !== "done" && task.status !== "failed") quickStatus("done"); }}>
+    <button
+      type="button"
+      class="task-status-btn status-{task.status}"
+      on:click|stopPropagation={() => {
+        if (task.status === "done" || task.status === "failed") {
+          quickStatus("todo");
+        } else {
+          quickStatus("done");
+        }
+      }}
+      title={task.status === "done" || task.status === "failed" ? $t("tasks.item.returnToTodo") : $t("tasks.item.markDone")}
+    >
       {#if task.status === "todo"}
-        <svg class="check-hover" width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2.5 6.5L5 9l4.5-6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg class="check-hover" width="13" height="13" viewBox="0 0 14 14" fill="none"><path d="M3 7.4l2.5 2.5 5.5-6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
       {:else if task.status === "progress"}
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M6 1v4l3 1.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="6" cy="6" r="5" stroke="currentColor" stroke-width="1.5" opacity="0.4"/></svg>
+        <svg width="13" height="13" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.4" opacity="0.5"/><path d="M7 3.8v3.4l2.3 1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
       {:else if task.status === "done"}
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2.5 6.5L5 9l4.5-6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg width="13" height="13" viewBox="0 0 14 14" fill="none"><path d="M3 7.4l2.5 2.5 5.5-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
       {:else if task.status === "failed"}
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M3 3l6 6M9 3L3 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M3.2 3.2l5.6 5.6M8.8 3.2L3.2 8.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
       {:else if task.status === "paused"}
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><rect x="3" y="2.5" width="2" height="7" rx="1" fill="currentColor"/><rect x="7" y="2.5" width="2" height="7" rx="1" fill="currentColor"/></svg>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><rect x="3" y="2.4" width="2" height="7.2" rx="0.9" fill="currentColor"/><rect x="7" y="2.4" width="2" height="7.2" rx="0.9" fill="currentColor"/></svg>
       {/if}
     </button>
 
@@ -323,12 +341,36 @@
         <span class="task-title" class:strikethrough={task.status === "done" || task.status === "failed"}>{task.title}</span>
       {/if}
 
-      <!-- Meta + controls under the title -->
+      <!-- Meta row under the title -->
       <div class="task-sub-row">
         {#if taskProject}
           <span class="task-project-chip" style="--pc:{taskProject.color}">
-            <span class="task-project-chip-dot"></span>
-            {taskProject.icon || "📁"} {taskProject.name}
+            <span class="task-project-folder" aria-hidden="true">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+                <path d="M2 4.2C2 3.54 2.54 3 3.2 3h2.9c.36 0 .7.16.93.44l.66.8h5.11c.66 0 1.2.54 1.2 1.2v5.36c0 .66-.54 1.2-1.2 1.2H3.2c-.66 0-1.2-.54-1.2-1.2V4.2z"/>
+              </svg>
+            </span>
+            <span class="task-project-name">{taskProject.name}</span>
+          </span>
+        {/if}
+
+        {#if task.priority}
+          <span class="task-priority-pill priority-{task.priority}">
+            {#if task.priority === "high"}{$t("tasks.priority.high")}{:else if task.priority === "medium"}{$t("tasks.priority.medium")}{:else}{$t("tasks.priority.low")}{/if}
+          </span>
+        {/if}
+
+        {#if (taskProject || task.priority) && (dateChipLabel || task.scheduledTime || hasDeadline || hasEstimate || hasActual || task.boundNotePath || checklistTotal > 0 || task.recurrence || isWorkoutTask || task.isWorkTask || isCarriedOver || ($activeTab === "all" && task.status !== "done" && task.status !== "failed"))}
+          <span class="task-meta-divider" aria-hidden="true"></span>
+        {/if}
+
+        {#if dateChipLabel}
+          <span class="task-date-chip">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2" y="2.8" width="12" height="11" rx="2.2" stroke="currentColor" stroke-width="1.35"/>
+              <path d="M5 1.6v2M11 1.6v2M2 6.4h12" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+            </svg>
+            <span>{dateChipLabel}</span>
           </span>
         {/if}
 
@@ -378,27 +420,42 @@
           <span class="task-timer total">⏱ {formatDuration(task.totalWorkTime)}</span>
         {/if}
 
-        {#if task.priority === "high"}
-          <span class="task-priority high">!</span>
-        {:else if task.priority === "medium"}
-          <span class="task-priority medium">~</span>
-        {/if}
-
-        {#if !isMobile && task.description}
-          <button class="task-icon-btn" class:active={showDescription} on:click|stopPropagation={() => showDescription = !showDescription} title={$t("tasks.item.description")}>
-            <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><rect x="1" y="1" width="10" height="10" rx="2" stroke="currentColor" stroke-width="1.2"/><line x1="3" y1="4" x2="9" y2="4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><line x1="3" y1="6.5" x2="7.5" y2="6.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        {#if task.boundNotePath}
+          <button type="button" class="task-icon-btn task-link-btn" on:click|stopPropagation={openNote} title={task.boundNotePath}>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+              <path d="M6.8 9.2a2.6 2.6 0 003.7 0l2.2-2.2a2.6 2.6 0 00-3.7-3.7l-.9.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M9.2 6.8a2.6 2.6 0 00-3.7 0L3.3 9a2.6 2.6 0 003.7 3.7l.9-.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
           </button>
         {/if}
 
-        <button class="task-icon-btn" class:active={showChecklist} on:click|stopPropagation={() => showChecklist = !showChecklist} title={$t("tasks.item.checklist")}>
-          <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><rect x="1" y="1" width="10" height="10" rx="2" stroke="currentColor" stroke-width="1.2"/><path d="M3.5 6l1.5 1.5L8.5 4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <button type="button" class="task-icon-btn" class:active={showChecklist} on:click|stopPropagation={() => showChecklist = !showChecklist} title={$t("tasks.item.checklist")}>
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+            <rect x="2" y="2" width="12" height="12" rx="3" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M5.2 8.1l1.9 1.9 3.8-4.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
           {#if checklistTotal > 0}<span class="task-icon-count">{checklistDone}/{checklistTotal}</span>{/if}
         </button>
+
+        {#if !isMobile && task.description}
+          <button type="button" class="task-icon-btn" class:active={showDescription} on:click|stopPropagation={() => showDescription = !showDescription} title={$t("tasks.item.description")}>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+              <rect x="2" y="2" width="12" height="12" rx="2.5" stroke="currentColor" stroke-width="1.35"/>
+              <path d="M4.8 6h6.4M4.8 9.5h4.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+            </svg>
+          </button>
+        {/if}
       </div>
     </div>
 
     <div class="task-actions-dropdown">
-      <button class="task-actions-toggle" on:click={toggleActionsMenu}>⋮</button>
+      <button type="button" class="task-actions-toggle" on:click={toggleActionsMenu} title={$t("tasks.panel.more")} aria-label={$t("tasks.panel.more")}>
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <circle cx="3.2" cy="8" r="1.35"/>
+          <circle cx="8" cy="8" r="1.35"/>
+          <circle cx="12.8" cy="8" r="1.35"/>
+        </svg>
+      </button>
     </div>
   </div>
 

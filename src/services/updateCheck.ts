@@ -89,118 +89,12 @@ function saveJson(key: string, value: string | number): void {
   }
 }
 
-async function downloadText(url: string): Promise<string> {
-  const resp = await requestUrl({ url, method: "GET" });
-  if (resp.status < 200 || resp.status >= 300) {
-    throw new Error(`HTTP ${resp.status}`);
-  }
-  return resp.text;
+/** Open the GitHub Releases page so the user or Obsidian's plugin manager can update safely. */
+export function openPluginRelease(release: LatestRelease): void {
+  window.open(release.url || RELEASES_URL, "_blank", "noopener,noreferrer");
 }
 
-/** Find plugin folder inside .obsidian/plugins (folder name may differ from id). */
-export async function findPluginDirByApp(app: CalendarPlugin["app"], manifestId: string): Promise<string | null> {
-  const configDir = app.vault.configDir;
-  const pluginsDir = `${configDir}/plugins`;
-  try {
-    const entries = await app.vault.adapter.list(pluginsDir);
-    for (const dir of entries.folders) {
-      try {
-        const manifestPath = `${dir}/manifest.json`;
-        if (await app.vault.adapter.exists(manifestPath)) {
-          const raw: string = await app.vault.adapter.read(manifestPath);
-          const manifest: { id?: string } = JSON.parse(raw) as { id?: string };
-          if (manifest.id === manifestId) return dir;
-        }
-      } catch {
-        /* skip broken manifest */
-      }
-    }
-  } catch {
-    /* list failed */
-  }
-  return null;
-}
-
-/**
- * Download release files into the plugin folder and reload the plugin.
- * Writes main.js, styles.css (if present), manifest.json.
- * File writes and hot-reload are independent: a reload failure still means a successful update.
- */
-export async function updatePluginNow(
-  plugin: CalendarPlugin,
-  release: LatestRelease
-): Promise<{ ok: boolean; error?: string }> {
-  try {
-    const pluginDir = await plugin.findPluginDir();
-    if (!pluginDir) return { ok: false, error: "plugin folder not found" };
-
-    const adapter = plugin.app.vault.adapter;
-    const version = release.version;
-
-    // Resolve asset URLs: release assets first, then conventional release-download paths
-    const assetUrl = (name: string, explicit?: string): string =>
-      explicit ||
-      `https://github.com/${REPO}/releases/download/v${version}/${name}`;
-
-    const mainJsUrl = assetUrl("main.js", release.assets.mainJs);
-    const mainJs = await downloadText(mainJsUrl);
-    if (!mainJs || mainJs.length < 100) {
-      return { ok: false, error: "downloaded main.js looks invalid" };
-    }
-
-    await adapter.write(`${pluginDir}/main.js`, mainJs);
-
-    try {
-      const manifestText = await downloadText(
-        assetUrl("manifest.json", release.assets.manifestJson),
-      );
-      if (manifestText.trim().startsWith("{")) {
-        await adapter.write(`${pluginDir}/manifest.json`, manifestText);
-      }
-    } catch {
-      // manifest is optional — keep the current one
-    }
-
-    try {
-      const styles = await downloadText(
-        assetUrl("styles.css", release.assets.stylesCss),
-      );
-      await adapter.write(`${pluginDir}/styles.css`, styles);
-    } catch {
-      // styles are optional
-    }
-
-    saveJson(LAST_NOTIFIED_KEY, version);
-    pluginUpdateInfo.set({ version: null });
-
-    // Hot-reload is best-effort: files are already on disk
-    try {
-      const plugins = (plugin.app as unknown as {
-        plugins?: {
-          disablePlugin?: (id: string) => Promise<void>;
-          enablePlugin?: (id: string) => Promise<void>;
-        };
-      }).plugins;
-      if (plugins?.disablePlugin && plugins?.enablePlugin) {
-        await plugins.disablePlugin(plugin.manifest.id);
-        await plugins.enablePlugin(plugin.manifest.id);
-        return { ok: true };
-      }
-    } catch {
-      return { ok: true, error: "reload-required" };
-    }
-
-    return { ok: true, error: "reload-required" };
-  } catch (e: unknown) {
-    return { ok: false, error: errorMessage(e) };
-  }
-}
-
-function showUpdateNotice(
-  latest: LatestRelease,
-  current: string,
-  plugin: CalendarPlugin
-): void {
+function showUpdateNotice(latest: LatestRelease, current: string): void {
   const notice = new Notice("", 0);
   const root = notice.messageEl;
 
@@ -216,30 +110,12 @@ function showUpdateNotice(
   const actions = root.createDiv({ cls: "worklife-update-actions" });
 
   const updateBtn = actions.createEl("button", {
-    text: tRaw("settings.update.updateNow"),
+    text: tRaw("settings.update.openRelease"),
     cls: "mod-cta",
   });
   updateBtn.addEventListener("click", () => {
-    void (async () => {
-      updateBtn.disabled = true;
-      updateBtn.textContent = tRaw("settings.update.updating");
-      const result = await updatePluginNow(plugin, latest);
-      updateBtn.disabled = false;
-      if (result.ok && result.error === "reload-required") {
-        updateBtn.textContent = tRaw("settings.update.updateSuccess", { version: latest.version });
-        new Notice(tRaw("settings.update.reloadRequired"));
-        notice.hide();
-        return;
-      }
-      if (result.ok) {
-        updateBtn.textContent = tRaw("settings.update.updateSuccess", { version: latest.version });
-        new Notice(tRaw("settings.update.updateSuccess", { version: latest.version }));
-        notice.hide();
-        return;
-      }
-      updateBtn.textContent = tRaw("settings.update.updateFailed");
-      new Notice(`${tRaw("settings.update.updateFailed")}: ${result.error || ""}`);
-    })();
+    openPluginRelease(latest);
+    notice.hide();
   });
 
   actions.createEl("button", {
@@ -262,7 +138,7 @@ export async function checkForPluginUpdate(
   try {
     latest = await fetchLatestRelease();
   } catch (e: unknown) {
-    console.warn("[update-check] failed:", e);
+    console.warn("[update-check] failed:", errorMessage(e));
     return null;
   }
   if (!latest) return null;
@@ -284,7 +160,7 @@ export async function checkForPluginUpdate(
 
   saveJson(LAST_NOTIFIED_KEY, latest.version);
   saveJson(LAST_CHECK_KEY, Date.now());
-  showUpdateNotice(latest, current, plugin);
+  showUpdateNotice(latest, current);
 
   const optsSettings = plugin.options;
   if (optsSettings.ntfyEnabled && optsSettings.ntfyTopic && !plugin.notificationService?.isNtfyScheduledDisabledOnThisDevice()) {

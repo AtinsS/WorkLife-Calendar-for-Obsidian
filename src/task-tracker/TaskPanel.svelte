@@ -2,15 +2,15 @@
   import { onMount, onDestroy } from "svelte";
   import { get } from "svelte/store";
   import type { App } from "obsidian";
-  import { Notice } from "obsidian";
   import moment from "moment";
   import { getDateUID } from "obsidian-daily-notes-interface";
   import type { ITask, IProject } from "./types";
   import {
     tasks, projects, selectedDate, activeTab, taskFilter,
-    updateTaskStatus, removeTask,
-    createNextRecurringInstance, clearAllRecurringTasks, clearRecurringByProject, clearRecurringByName, resetTaskTimer,
-    carryOverOverdueTasks, updateRecurringSeries,
+    updateTaskStatus,
+    createNextRecurringInstance, clearAllRecurringTasks, clearRecurringByProject, clearRecurringByName,
+    resetTaskTimer, updateRecurringSeries,
+    carryOverOverdueTasks,
   } from "./stores";
   import TaskItem from "./TaskItem.svelte";
   import { requestTaskDeletion } from "./taskDeletion";
@@ -18,16 +18,18 @@
   import TimeLogsModal from "./TimeLogsModal.svelte";
   import { TaskModal } from "./TaskModal";
   import { ProjectModal } from "./ProjectModal";
-  import { t } from "../i18n";
+  import { t, locale } from "../i18n";
   import { formatDayLabel } from "../utils/moment";
   import { settings } from "../ui/stores";
-  import { errorMessage } from "../utils/sanitize";
-  import { pluginUpdateInfo, updatePluginNow, fetchLatestRelease } from "../services/updateCheck";
+  import { pluginUpdateInfo, openPluginRelease, fetchLatestRelease } from "../services/updateCheck";
   import { collectAllCalendarOccurrences, customEventsStore, type ICustomEvent } from "../services/customEvents";
   import { subscriptionCalendars, type ICalendarSubscription } from "../services/calendarSubscriptions";
   import type { IcsCalendar } from "../services/icsFeed";
+  import { TOGGLE_TASK_SIDEBAR_EVENT } from "../constants";
 
   export let appInstance: App;
+  export let hasSidebar = false;
+  export let sidebarOpen = true;
 
   let isMobile = typeof window !== "undefined" && window.innerWidth <= 768;
   let mqlMobile: MediaQueryList | null = null;
@@ -40,7 +42,6 @@
       mqlHandler = (e: MediaQueryListEvent) => { isMobile = e.matches; };
       mqlMobile.addEventListener("change", mqlHandler);
     }
-    // Carry over overdue tasks whenever the panel opens
     carryOverOverdueTasks();
   });
 
@@ -50,15 +51,20 @@
     }
   });
 
-  let showTimeLogs = false;
   let showMenu = false;
-  let showSearch = false;
-  let showProjectPicker = false;
+  let showTimeLogs = false;
   let searchQuery = "";
   let sortMode: "time" | "priority" = "time";
 
+  let showRecurringRoot = false;
+  let recurringPanel: "clear" | "edit" | null = null;
+
   $: currentDate = $selectedDate;
   $: inboxMode = $activeTab === "inbox";
+  $: activeProject = $taskFilter.projectId
+    ? $projects.find((p) => p.id === $taskFilter.projectId) ?? null
+    : null;
+
   $: allTasksForDate = inboxMode
     ? $tasks.filter((t) => !t.dateUID || !/(\d{4}-\d{2}-\d{2})/.test(t.dateUID))
     : currentDate
@@ -74,6 +80,7 @@
     const m = moment(match[1]).subtract(1, "day");
     selectedDate.set(getDateUID(m, "day"));
   }
+
   function nextDay() {
     if (!currentDate) return;
     if ($activeTab === "inbox") activeTab.set("all");
@@ -82,15 +89,30 @@
     const m = moment(match[1]).add(1, "day");
     selectedDate.set(getDateUID(m, "day"));
   }
+
   function goToday() {
     if ($activeTab === "inbox") activeTab.set("all");
     selectedDate.set(getDateUID(moment(), "day"));
   }
 
-  function showAllTasks() {
+  /** Clicking «Все задачи» shows every task in the vault regardless of date. */
+  function showAllTasksEverywhere() {
     if ($activeTab === "inbox") activeTab.set("all");
-    if (currentDate) selectedDate.set(null);
-    else goToday();
+    selectedDate.set(null);
+  }
+
+  /** Single sort toggle: defaults to "time", switches between "time" and "priority". */
+  function toggleSortMode() {
+    sortMode = sortMode === "time" ? "priority" : "time";
+  }
+
+  function clearProjectFilter() {
+    taskFilter.update((f) => ({ ...f, projectId: null }));
+  }
+
+  function toggleProjectSidebar() {
+    window.dispatchEvent(new CustomEvent(TOGGLE_TASK_SIDEBAR_EVENT));
+    closeMenu();
   }
 
   /** Enter/Space on date label — ignore when typing in form fields (Space must insert). */
@@ -104,11 +126,9 @@
     if ($taskFilter.projectId && t.projectId !== $taskFilter.projectId) return false;
     if (searchQuery && !t.title.toLowerCase().includes(searchQuery.toLowerCase())) return false;
     if (inboxMode) {
-      // Inbox is a work queue — show every status until the task is dated.
       return t.status !== "done" && t.status !== "failed";
     }
     if ($activeTab === "all") {
-      // «Все» — все статусы: и выполненные, и невыполненные
       return true;
     }
     if (t.deadline && t.status !== "done" && t.status !== "failed") return true;
@@ -116,7 +136,6 @@
   });
 
   $: showAllDates = !currentDate;
-  /** Есть ли задачи в текущем контексте (день / все даты) до фильтров вкладки/поиска. */
   $: hasTasksForView = showAllDates ? $tasks.length > 0 : allTasksForDate.length > 0;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   $: taskGroups = (showAllDates
@@ -140,7 +159,6 @@
   }
 
   function dayRange(dateUID: string | null): { start: Date; end: Date } | null {
-    // «Все задачи» clears selectedDate — there is no day to build events for.
     if (!dateUID) return null;
     const match = dateUID.match(/(\d{4}-\d{2}-\d{2})/);
     if (!match) return null;
@@ -199,6 +217,53 @@
 
   $: dayEvents = buildDayEvents(currentDate, $settings, $customEventsStore, $subscriptionCalendars);
 
+  function sortTasks(taskList: ITask[]): ITask[] {
+    return [...taskList].sort((a, b) => {
+      if (a.status === "done" && b.status === "done") return (b.updatedAt || 0) - (a.updatedAt || 0);
+      if (a.status === "done") return 1;
+      if (b.status === "done") return -1;
+      const aOverdue = !!a.carriedOverFrom;
+      const bOverdue = !!b.carriedOverFrom;
+      if (aOverdue && !bOverdue) return -1;
+      if (!aOverdue && bOverdue) return 1;
+      const aTime = a.scheduledTime || "";
+      const bTime = b.scheduledTime || "";
+      if (aTime && bTime) return aTime.localeCompare(bTime);
+      if (aTime) return -1;
+      if (bTime) return 1;
+      if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+      return (a.createdAt || 0) - (b.createdAt || 0);
+    });
+  }
+
+  function sortTasksChronologically(taskList: ITask[]): ITask[] {
+    return sortTasks(taskList);
+  }
+
+  const PRIORITY_ORDER: Record<string, number> = { high: 0, medium: 1, low: 2 };
+
+  function sortTasksByPriority(taskList: ITask[]): ITask[] {
+    return [...taskList].sort((a, b) => {
+      if (a.status === "done" && b.status === "done") return (b.updatedAt || 0) - (a.updatedAt || 0);
+      if (a.status === "done") return 1;
+      if (b.status === "done") return -1;
+      const aOverdue = !!a.carriedOverFrom;
+      const bOverdue = !!b.carriedOverFrom;
+      if (aOverdue && !bOverdue) return -1;
+      if (!aOverdue && bOverdue) return 1;
+      const aPri = PRIORITY_ORDER[a.priority] ?? 3;
+      const bPri = PRIORITY_ORDER[b.priority] ?? 3;
+      if (aPri !== bPri) return aPri - bPri;
+      const aTime = a.scheduledTime || "";
+      const bTime = b.scheduledTime || "";
+      if (aTime && bTime) return aTime.localeCompare(bTime);
+      if (aTime) return -1;
+      if (bTime) return 1;
+      if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+      return (a.createdAt || 0) - (b.createdAt || 0);
+    });
+  }
+
   function groupTasksByProject(taskList: ITask[], projectList: IProject[]): { project: IProject | null; tasks: ITask[] }[] {
     const groups = new Map<string, ITask[]>();
     const noProject: ITask[] = [];
@@ -224,75 +289,6 @@
       result.unshift({ project: null, tasks: sortTasks(noProject) });
     }
     return result;
-  }
-
-  function sortTasks(taskList: ITask[]): ITask[] {
-    return [...taskList].sort((a, b) => {
-      if (a.status === "done" && b.status === "done") return (b.updatedAt || 0) - (a.updatedAt || 0);
-      if (a.status === "done") return 1;
-      if (b.status === "done") return -1;
-      // Carried-over (overdue) tasks first
-      const aOverdue = !!a.carriedOverFrom;
-      const bOverdue = !!b.carriedOverFrom;
-      if (aOverdue && !bOverdue) return -1;
-      if (!aOverdue && bOverdue) return 1;
-      const aTime = a.scheduledTime || "";
-      const bTime = b.scheduledTime || "";
-      if (aTime && bTime) return aTime.localeCompare(bTime);
-      if (aTime) return -1;
-      if (bTime) return 1;
-      if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
-      return (a.createdAt || 0) - (b.createdAt || 0);
-    });
-  }
-
-  function sortTasksChronologically(taskList: ITask[]): ITask[] {
-    return [...taskList].sort((a, b) => {
-      if (a.status === "done" && b.status === "done") return (b.updatedAt || 0) - (a.updatedAt || 0);
-      if (a.status === "done") return 1;
-      if (b.status === "done") return -1;
-      // Carried-over (overdue) tasks first
-      const aOverdue = !!a.carriedOverFrom;
-      const bOverdue = !!b.carriedOverFrom;
-      if (aOverdue && !bOverdue) return -1;
-      if (!aOverdue && bOverdue) return 1;
-      const aTime = a.scheduledTime || "";
-      const bTime = b.scheduledTime || "";
-      if (aTime && bTime) return aTime.localeCompare(bTime);
-      if (aTime) return -1;
-      if (bTime) return 1;
-      if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
-      return (a.createdAt || 0) - (b.createdAt || 0);
-    });
-  }
-
-  const PRIORITY_ORDER: Record<string, number> = { high: 0, medium: 1, low: 2 };
-
-  function sortTasksByPriority(taskList: ITask[]): ITask[] {
-    return [...taskList].sort((a, b) => {
-      if (a.status === "done" && b.status === "done") return (b.updatedAt || 0) - (a.updatedAt || 0);
-      if (a.status === "done") return 1;
-      if (b.status === "done") return -1;
-      // Carried-over (overdue) tasks first — above all priorities
-      const aOverdue = !!a.carriedOverFrom;
-      const bOverdue = !!b.carriedOverFrom;
-      if (aOverdue && !bOverdue) return -1;
-      if (!aOverdue && bOverdue) return 1;
-      const aPri = PRIORITY_ORDER[a.priority] ?? 3;
-      const bPri = PRIORITY_ORDER[b.priority] ?? 3;
-      if (aPri !== bPri) return aPri - bPri;
-      const aTime = a.scheduledTime || "";
-      const bTime = b.scheduledTime || "";
-      if (aTime && bTime) return aTime.localeCompare(bTime);
-      if (aTime) return -1;
-      if (bTime) return 1;
-      if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
-      return (a.createdAt || 0) - (b.createdAt || 0);
-    });
-  }
-
-  function toggleSortMode() {
-    sortMode = sortMode === "time" ? "priority" : "time";
   }
 
   function groupTasksByDateAndProject(taskList: ITask[], projectList: IProject[]): { dateUID: string; dateLabel: string; groups: { project: IProject | null; tasks: ITask[] }[] }[] {
@@ -332,9 +328,22 @@
   function formatDate(dateUID: string): string {
     if (!dateUID) return $t("tasks.panel.dateNotSelected");
     const match = dateUID.match(/^(?:day|week|month)-(\d{4}-\d{2}-\d{2})/);
-    // Short weekday («пн») on small screens — full names eat the chrome.
     if (match) return formatDayLabel(match[1], isMobile);
     return dateUID;
+  }
+
+  /** Full weekday date for the hero header ("Воскресенье, 20 декабря 2026" / "Sunday, December 20, 2026"). */
+  function formatHeroDate(dateUID: string | null, loc: string): string {
+    if (!dateUID) return $t("tasks.panel.allDates");
+    const match = dateUID.match(/^(?:day|week|month)-(\d{4}-\d{2}-\d{2})/);
+    if (!match) return dateUID;
+    const m = moment(match[1], "YYYY-MM-DD", true);
+    if (!m.isValid()) return dateUID;
+    if (loc === "ru") {
+      const s = m.format("dddd, D MMMM YYYY");
+      return s.charAt(0).toUpperCase() + s.slice(1);
+    }
+    return m.format("dddd, MMMM D, YYYY");
   }
 
   function openCreateTask() {
@@ -345,8 +354,6 @@
       new QuickAddModal(appInstance, m.isValid() ? m : moment(), () => {
         /* list is store-driven */
       }, {
-        // From Inbox the task is born undated — schedule it later.
-        undated: $activeTab === "inbox",
         onTaskCreated: () => {
           /* list is store-driven */
         },
@@ -355,7 +362,6 @@
   }
 
   async function handleTaskDelete(task: ITask) {
-    // Recurring tasks ask "this occurrence / whole series" — see taskDeletion.ts
     requestTaskDeletion(appInstance, task.id);
   }
 
@@ -375,18 +381,10 @@
     if (newStatus === "done") handleRecurringNext(task);
   }
 
-  async function clearCompletedTasks() {
-    if (!appInstance) return;
-    const allTasksList = get(tasks);
-    const completedTasks = allTasksList.filter((t) => t.completed);
-    if (completedTasks.length === 0) { alert($t("tasks.panel.noCompleted")); return; }
-    if (!confirm($t("tasks.panel.deleteCompleted", { count: completedTasks.length }))) return;
-    for (const task of completedTasks) {
-      removeTask(task.id);
-    }
+  function openProjectSettings() {
+    new ProjectModal(appInstance).open();
   }
 
-  function openProjectSettings() { new ProjectModal(appInstance).open(); }
   function toggleMenu() {
     showMenu = !showMenu;
     if (!showMenu) {
@@ -394,16 +392,12 @@
       recurringPanel = null;
     }
   }
+
   function closeMenu() {
     showMenu = false;
     showRecurringRoot = false;
     recurringPanel = null;
   }
-  function toggleSearch() { showSearch = !showSearch; if (!showSearch) searchQuery = ""; }
-
-  /** Вложенное меню повторяющихся: root → clear | edit */
-  let showRecurringRoot = false;
-  let recurringPanel: "clear" | "edit" | null = null;
 
   function toggleRecurringRoot() {
     showRecurringRoot = !showRecurringRoot;
@@ -463,262 +457,296 @@
   }
 
   let currentPluginVersion = "";
-  let updatingPlugin = false;
   onMount(() => {
     const plugin = (appInstance as unknown as {
       plugins?: { getPlugin?: (id: string) => { manifest?: { version?: string } } | undefined };
     }).plugins?.getPlugin?.("worklife-calendar");
     currentPluginVersion = plugin?.manifest?.version || "";
   });
-  async function runPluginUpdate() {
-    if (updatingPlugin) return;
-    updatingPlugin = true;
+
+  async function openLatestRelease() {
     try {
-      const plugin = (appInstance as unknown as {
-        plugins?: { getPlugin?: (id: string) => import("../main").default | undefined };
-      }).plugins?.getPlugin?.("worklife-calendar");
-      if (!plugin) {
-        new Notice($t("settings.update.updateFailed"));
-        return;
-      }
       const latest = await fetchLatestRelease();
-      if (!latest) {
-        new Notice($t("settings.update.checkFailed"));
+      if (latest) {
+        openPluginRelease(latest);
         return;
       }
-      const result = await updatePluginNow(plugin, latest);
-      if (result.ok) {
-        new Notice($t("settings.update.updateSuccess", { version: latest.version }));
-        if (result.error === "reload-required") {
-          new Notice($t("settings.update.reloadRequired"));
-        }
-        pluginUpdateInfo.set({ version: null });
-      } else {
-        new Notice(`${$t("settings.update.updateFailed")}: ${result.error || ""}`);
-      }
-    } catch (e) {
-      new Notice(`${$t("settings.update.updateFailed")}: ${errorMessage(e)}`);
-    } finally {
-      updatingPlugin = false;
+    } catch {
+      /* fall through to releases page */
     }
+    window.open("https://github.com/AtinsS/WorkLife-Calendar-for-Obsidian/releases", "_blank", "noopener,noreferrer");
   }
 </script>
 
 <svelte:window on:click={closeMenu} />
 
-<div class="task-tracker-panel" role="region" aria-label={$t("tasks.panel.title")}>
+<div class="task-tracker-panel task-v2" role="region" aria-label={$t("tasks.panel.title")}>
   {#if $pluginUpdateInfo.version}
     <div class="task-update-banner">
       <span class="task-update-text">{$t("settings.update.availableTitle", { version: $pluginUpdateInfo.version, current: currentPluginVersion })}</span>
-      <button class="task-update-btn" disabled={updatingPlugin} on:click={runPluginUpdate}>
-        {updatingPlugin ? $t("settings.update.updating") : `${$t("settings.update.updateNow")} · ${$pluginUpdateInfo.version}`}
+      <button class="task-update-btn" on:click={openLatestRelease}>
+        {`${$t("settings.update.openRelease")} · ${$pluginUpdateInfo.version}`}
       </button>
     </div>
   {/if}
-  <!-- ═══════ MOBILE HEADER ═══════ -->
-  {#if isMobile}
-    <div class="task-tracker-mob-header">
-      {#if !inboxMode}
-      <button class="task-tracker-btn all-tasks-btn" class:active={!currentDate && $activeTab !== "inbox"}
-        on:click|stopPropagation={showAllTasks}
-        title={currentDate ? $t("tasks.panel.allTasks") : $t("tasks.panel.today")}>📋</button>
-      {/if}
-      <div class="task-tracker-mob-project-picker">
-        <button class="task-tracker-mob-project-btn" on:click|stopPropagation={() => showProjectPicker = !showProjectPicker}>
-          {#if $taskFilter.projectId}
-            {@const proj = $projects.find(p => p.id === $taskFilter.projectId)}
-            <span style="color: {proj?.color || 'var(--mcp-accent)'}">{proj?.icon || '📁'}</span>
-            <span>{proj?.name || $t("tasks.modal.project")}</span>
-          {:else}
-            <span>📂</span>
-            <span>{$t("tasks.tabs.all")}</span>
-          {/if}
-          <span class="project-picker-arrow" class:rotated={showProjectPicker}>▾</span>
-        </button>
-        {#if showProjectPicker}
-          <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
-          <div class="task-tracker-mob-project-dropdown" on:click|stopPropagation on:keydown|stopPropagation>
-            <button class="project-dropdown-item" class:active={$taskFilter.projectId === null}
-              on:click={() => { taskFilter.update(f => ({ ...f, projectId: null })); showProjectPicker = false; }}>
-              <span>📂</span> {$t("tasks.tabs.all")}
+
+  <!-- ═══════ ROW 1: HERO HEADER (icon + date + day nav | progress + search + CTA + menu) ═══════ -->
+  <header class="task-hero-header">
+    <div class="task-hero-left">
+      <div class="task-hero-badge" aria-hidden="true">
+        <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+          <circle cx="14" cy="14" r="10.5" stroke="currentColor" stroke-width="2.2" opacity="0.9"/>
+          <path d="M9.2 14.2l3.2 3.2 6.4-7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="task-hero-date-row">
+        <span class="task-hero-date-icon" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <rect x="2" y="2.5" width="12" height="11.5" rx="2.5" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M5 1.5v2M11 1.5v2M2 6.2h12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+        </span>
+        {#if inboxMode}
+          <span class="task-hero-date-text">{$t("tasks.kanban.inbox")}</span>
+        {:else if currentDate}
+          <button
+            type="button"
+            class="task-hero-date-btn"
+            on:click={goToday}
+            on:keydown={onDateKeydown}
+            title={$t("tasks.panel.today")}
+          >
+            {formatHeroDate(currentDate, $locale)}
+          </button>
+          <div class="task-hero-nav">
+            <button type="button" class="task-hero-nav-btn" on:click={prevDay} title={$t("tasks.panel.prevDay")} aria-label={$t("tasks.panel.prevDay")}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M10 3.5L5.5 8l4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
-            {#each $projects.filter(p => !p.archived) as project (project.id)}
-              <button class="project-dropdown-item" class:active={$taskFilter.projectId === project.id}
-                on:click={() => { taskFilter.update(f => ({ ...f, projectId: f.projectId === project.id ? null : project.id })); showProjectPicker = false; }}>
-                <span style="color: {project.color}">{project.icon || '📁'}</span> {project.name}
-              </button>
-            {/each}
+            <button type="button" class="task-hero-nav-btn" on:click={nextDay} title={$t("tasks.panel.nextDay")} aria-label={$t("tasks.panel.nextDay")}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
           </div>
+        {:else}
+          <span class="task-hero-date-text">{$t("tasks.panel.allDates")}</span>
+          <button
+            type="button"
+            class="task-hero-date-btn task-hero-today-link"
+            on:click={goToday}
+            title={$t("tasks.panel.today")}
+          >
+            {$t("tasks.panel.today")}
+          </button>
         {/if}
       </div>
-      <button class="task-tracker-btn icon-btn" class:active={showSearch}
-        on:click|stopPropagation={toggleSearch} title={$t("tasks.panel.search")}>🔍</button>
-      {#if !inboxMode}
-      <button class="task-tracker-btn sort-btn" class:active={sortMode === "priority"}
-        on:click|stopPropagation={toggleSortMode}
-        title={sortMode === "time" ? $t("tasks.panel.sortByTime") : $t("tasks.panel.sortByPriority")}>
-        {sortMode === "time" ? "🕐" : "🔺"}
-      </button>
+    </div>
+
+    <div class="task-hero-right">
+      {#if totalCount > 0}
+        <div class="task-hero-progress" title={doneCount + "/" + totalCount}>
+          <div class="task-hero-progress-ring" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+              <circle cx="14" cy="14" r="11" stroke="currentColor" stroke-width="2" opacity="0.85"/>
+              <path d="M9.5 14.3l3 3 6-6.4" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div class="task-hero-progress-body">
+            <span class="task-hero-progress-label">
+              {$t("tasks.panel.progressSummary", { done: String(doneCount), total: String(totalCount) })}
+            </span>
+            <div class="task-hero-progress-bar">
+              <div
+                class="task-hero-progress-fill"
+                style="width: {totalCount ? Math.round((doneCount / totalCount) * 100) : 0}%"
+              ></div>
+            </div>
+          </div>
+        </div>
       {/if}
-      <button class="task-tracker-btn add-btn" on:click|stopPropagation={openCreateTask}>+</button>
-      <div class="task-tracker-menu-wrapper">
-        <button class="task-tracker-btn" on:click|stopPropagation={toggleMenu} title={$t("tasks.panel.more")}>⋮</button>
+
+      <div class="task-hero-search">
+        <span class="task-hero-search-icon" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+            <circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M10.8 10.8l3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <input
+          type="text"
+          class="task-hero-search-input"
+          placeholder={$t("tasks.panel.search")}
+          bind:value={searchQuery}
+        />
+        {#if searchQuery}
+          <button
+            type="button"
+            class="task-hero-search-clear"
+            on:click={() => (searchQuery = "")}
+            title={$t("tasks.panel.searchClear")}
+            aria-label={$t("tasks.panel.searchClear")}
+          >×</button>
+        {/if}
+      </div>
+
+      <button type="button" class="task-hero-add-btn" on:click={openCreateTask} title={$t("tasks.modal.newTask")}>
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <span>{$t("tasks.modal.newTask")}</span>
+      </button>
+
+      <div class="task-tracker-menu-wrapper task-hero-menu">
+        <button
+          type="button"
+          class="task-kebab-btn"
+          class:active={showMenu}
+          on:click|stopPropagation={toggleMenu}
+          title={$t("tasks.panel.more")}
+          aria-label={$t("tasks.panel.more")}
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <circle cx="8" cy="3.2" r="1.4"/>
+            <circle cx="8" cy="8" r="1.4"/>
+            <circle cx="8" cy="12.8" r="1.4"/>
+          </svg>
+        </button>
+
         {#if showMenu}
           <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
           <div class="task-tracker-dropdown" on:click|stopPropagation on:keydown|stopPropagation role="menu" tabindex="-1">
-            <!-- Канбан/Расписание/Привычки — в бесшовном переключателе, не в меню -->
-            <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => { openProjectSettings(); closeMenu(); }}>{$t("tasks.panel.menuProjects")}</button>
-            <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => { showTimeLogs = true; closeMenu(); }}>{$t("tasks.panel.menuTimeLogs")}</button>
-            <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => { clearCompletedTasks(); closeMenu(); }}>{$t("tasks.panel.menuCleanDone")}</button>
-            <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={toggleRecurringRoot} aria-expanded={showRecurringRoot}>{$t("tasks.panel.menuRecurringActions")} <span class="submenu-arrow" class:rotated={showRecurringRoot}>▸</span></button>
+            <button
+              type="button"
+              class="task-tracker-dropdown-item"
+              role="menuitem"
+              on:click|stopPropagation={() => { openProjectSettings(); closeMenu(); }}
+            >
+              {$t("tasks.panel.menuProjects")}
+            </button>
+            <button
+              type="button"
+              class="task-tracker-dropdown-item"
+              role="menuitem"
+              on:click|stopPropagation={() => { showTimeLogs = true; closeMenu(); }}
+            >
+              {$t("tasks.panel.menuTimeLogs")}
+            </button>
+            <button
+              type="button"
+              class="task-tracker-dropdown-item"
+              role="menuitem"
+              on:click|stopPropagation={toggleRecurringRoot}
+              aria-expanded={showRecurringRoot}
+            >
+              <span>{$t("tasks.panel.menuRecurringActions")}</span>
+              <span class="submenu-arrow" class:rotated={showRecurringRoot}>▸</span>
+            </button>
             {#if showRecurringRoot}
               <div class="task-tracker-submenu">
-                <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={showRecurringClear}>{$t("tasks.panel.menuCleanRecurring")} <span class="submenu-arrow" class:rotated={recurringPanel === "clear"}>▸</span></button>
-                <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={showRecurringEdit}>{$t("tasks.panel.menuEditRecurring")} <span class="submenu-arrow" class:rotated={recurringPanel === "edit"}>▸</span></button>
+                <button type="button" class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={showRecurringClear}>
+                  <span>{$t("tasks.panel.menuCleanRecurring")}</span>
+                  <span class="submenu-arrow" class:rotated={recurringPanel === "clear"}>▸</span>
+                </button>
+                <button type="button" class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={showRecurringEdit}>
+                  <span>{$t("tasks.panel.menuEditRecurring")}</span>
+                  <span class="submenu-arrow" class:rotated={recurringPanel === "edit"}>▸</span>
+                </button>
                 {#if recurringPanel === "clear"}
                   <div class="task-tracker-submenu task-tracker-submenu-nested">
-                    <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={clearRecurringAll}>{$t("tasks.panel.recurringAll")}</button>
+                    <button type="button" class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={clearRecurringAll}>{$t("tasks.panel.recurringAll")}</button>
                     {#each getRecurringProjects() as proj (proj.id)}
-                      <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => clearRecurringByProj(proj.id)}>{proj.icon} {proj.name}</button>
+                      <button type="button" class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => clearRecurringByProj(proj.id)}>{proj.icon} {proj.name}</button>
                     {/each}
                     {#each getRecurringNames() as name (name)}
-                      <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => clearRecurringByTitle(name)}>📝 {name}</button>
+                      <button type="button" class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => clearRecurringByTitle(name)}>📝 {name}</button>
                     {/each}
                   </div>
                 {:else if recurringPanel === "edit"}
                   <div class="task-tracker-submenu task-tracker-submenu-nested">
                     {#each getRecurringParents() as rtask (rtask.id)}
-                      <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => editRecurringTask(rtask)}>🔄 {rtask.title}</button>
+                      <button type="button" class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => editRecurringTask(rtask)}>🔄 {rtask.title}</button>
                     {/each}
                   </div>
                 {/if}
               </div>
             {/if}
+            {#if hasSidebar && !isMobile}
+              <div class="task-tracker-dropdown-divider" role="separator"></div>
+              <button
+                type="button"
+                class="task-tracker-dropdown-item"
+                role="menuitem"
+                on:click|stopPropagation={toggleProjectSidebar}
+              >
+                <span class="task-menu-toggle-label">{$t("tasks.panel.openSidebar")}</span>
+                <span class="task-menu-switch" class:on={sidebarOpen} aria-hidden="true"></span>
+              </button>
+            {/if}
           </div>
         {/if}
       </div>
     </div>
-    <div class="task-tracker-mob-filters">
-      <button class="mob-filter-btn" class:active={$activeTab === "all"} on:click={() => activeTab.set("all")}>{$t("tasks.tabs.all")}</button>
-      <button class="mob-filter-btn" class:active={$activeTab === "inbox"} on:click={() => activeTab.set("inbox")}>{$t("tasks.kanban.inbox")}</button>
-      <button class="mob-filter-btn" class:active={$activeTab === "todo"} on:click={() => activeTab.set("todo")}>{$t("tasks.tabs.todo")}</button>
-      <button class="mob-filter-btn" class:active={$activeTab === "progress"} on:click={() => activeTab.set("progress")}>{$t("tasks.tabs.progress")}</button>
-      <button class="mob-filter-btn" class:active={$activeTab === "paused"} on:click={() => activeTab.set("paused")}>{$t("tasks.tabs.paused")}</button>
-      <button class="mob-filter-btn" class:active={$activeTab === "done"} on:click={() => activeTab.set("done")}>{$t("tasks.tabs.done")}</button>
-      <button class="mob-filter-btn" class:active={$activeTab === "failed"} on:click={() => activeTab.set("failed")}>{$t("tasks.tabs.failed")}</button>
-    </div>
-    <div class="task-tracker-mob-date">
-      {#if inboxMode}
-        <span class="task-tracker-date-all">📥 {$t("tasks.kanban.inbox")}</span>
-      {:else if currentDate}
-        <button class="date-nav-btn" on:click={prevDay}>‹</button>
-        <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
-        <span class="task-tracker-date" role="button" tabindex="0" on:click={goToday} on:keydown={onDateKeydown}>{formatDate(currentDate)}</span>
-        <button class="date-nav-btn" on:click={nextDay}>›</button>
-      {:else}
-        <span class="task-tracker-date-all">{$t("tasks.panel.allTasks")}</span>
+  </header>
+
+  <!-- ═══════ ROW 2: PRIMARY ACTIONS (Все задачи | По времени / По приоритету) ═══════ -->
+  <div class="task-mode-row">
+    <div class="task-mode-group">
+      <button
+        type="button"
+        class="task-mode-pill"
+        class:active={showAllDates && !inboxMode}
+        on:click={showAllTasksEverywhere}
+        title={$t("tasks.panel.allTasks")}
+      >
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M2.5 4h11M2.5 8h11M2.5 12h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+        <span>{$t("tasks.panel.allTasks")}</span>
+        {#if totalCount > 0}
+          <span class="task-mode-badge">{totalCount}</span>
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        class="task-mode-pill"
+        class:active={sortMode === "priority"}
+        on:click={toggleSortMode}
+        title={sortMode === "time" ? $t("tasks.panel.sortByPriority") : $t("tasks.panel.sortByTime")}
+      >
+        {#if sortMode === "time"}
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M8 4.8v3.4l2.2 1.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>{$t("tasks.panel.sortByTime")}</span>
+        {:else}
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 3.2l4.2 5.4H3.8L8 3.2z" fill="currentColor" opacity="0.9"/>
+            <path d="M8 8.6v4.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <span>{$t("tasks.panel.sortByPriority")}</span>
+        {/if}
+      </button>
+
+      {#if activeProject}
+        <button
+          type="button"
+          class="task-project-active-chip"
+          style="--pc: {activeProject.color || 'var(--mcp-accent)'}"
+          on:click={clearProjectFilter}
+          title={$t("tasks.panel.allProjects")}
+        >
+          <span class="task-project-chip-dot"></span>
+          <span>{activeProject.name}</span>
+          <span class="task-chip-x" aria-hidden="true">×</span>
+        </button>
       {/if}
     </div>
-  {/if}
+  </div>
 
-  <!-- ═══════ DESKTOP HEADER ═══════ -->
-  {#if !isMobile}
-    <div class="task-tracker-header">
-      <div class="task-tracker-header-left">
-        <span class="task-tracker-title">{$t("tasks.panel.title")}</span>
-        {#if inboxMode}
-          <span class="task-tracker-date-all">📥 {$t("tasks.kanban.inbox")}</span>
-        {:else if currentDate}
-          <div class="task-tracker-date-nav">
-            <button class="date-nav-btn" on:click={prevDay} title={$t("tasks.panel.prevDay")}>‹</button>
-            <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
-            <span class="task-tracker-date" role="button" tabindex="0" on:click={goToday} on:keydown={onDateKeydown} title={$t("tasks.panel.today")}>{formatDate(currentDate)}</span>
-            <button class="date-nav-btn" on:click={nextDay} title={$t("tasks.panel.nextDay")}>›</button>
-          </div>
-        {:else}
-          <span class="task-tracker-date-all">{$t("tasks.panel.allTasks")}</span>
-        {/if}
-      </div>
-      <div class="task-tracker-header-right">
-        {#if totalCount > 0}
-          <div class="task-tracker-progress" title="{doneCount}/{totalCount}">
-            <span class="task-tracker-count">{doneCount}/{totalCount}</span>
-            <div class="task-tracker-progress-bar">
-              <div class="task-tracker-progress-fill" style="width: {totalCount ? Math.round((doneCount / totalCount) * 100) : 0}%"></div>
-            </div>
-          </div>
-        {/if}
-        {#if !inboxMode}
-        <button class="task-tracker-btn all-tasks-btn" class:active={!currentDate && $activeTab !== "inbox"}
-          on:click|stopPropagation={showAllTasks}
-          title={currentDate ? $t("tasks.panel.allTasks") : $t("tasks.panel.today")}>
-          <span class="btn-glyph">📋</span>
-          <span class="btn-label">{$t("tasks.panel.allTasks")}</span>
-        </button>
-        <!-- Переключение Канбан/Расписание — только мобильные; на десктопе через меню -->
-        <button class="task-tracker-btn sort-btn" class:active={sortMode === "priority"}
-          on:click|stopPropagation={toggleSortMode}
-          title={sortMode === "time" ? $t("tasks.panel.sortByTime") : $t("tasks.panel.sortByPriority")}>
-          <span class="btn-glyph">{sortMode === "time" ? "🕐" : "🔺"}</span>
-          <span class="btn-label">{sortMode === "time" ? $t("tasks.panel.sortByTime") : $t("tasks.panel.sortByPriority")}</span>
-        </button>
-        {/if}
-        <button class="task-tracker-btn icon-btn" class:active={showSearch} on:click|stopPropagation={toggleSearch} title={$t("tasks.panel.search")}>
-          <span class="btn-glyph">🔍</span>
-          <span class="btn-label">{$t("tasks.panel.search")}</span>
-        </button>
-        <button class="task-tracker-btn add-btn" on:click|stopPropagation={openCreateTask} title={$t("tasks.modal.newTask")}>
-          <span class="btn-glyph">+</span>
-          <span class="btn-label">{$t("tasks.modal.newTask")}</span>
-        </button>
-        <div class="task-tracker-menu-wrapper">
-          <button class="task-tracker-btn" on:click|stopPropagation={toggleMenu}>⋮</button>
-          {#if showMenu}
-            <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
-          <div class="task-tracker-dropdown" on:click|stopPropagation on:keydown|stopPropagation role="menu" tabindex="-1">
-              <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => { openProjectSettings(); closeMenu(); }}>{$t("tasks.panel.menuProjects")}</button>
-              <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => { showTimeLogs = true; closeMenu(); }}>{$t("tasks.panel.menuTimeLogs")}</button>
-              <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => { clearCompletedTasks(); closeMenu(); }}>{$t("tasks.panel.menuCleanDone")}</button>
-              <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={toggleRecurringRoot} aria-expanded={showRecurringRoot}>{$t("tasks.panel.menuRecurringActions")} <span class="submenu-arrow" class:rotated={showRecurringRoot}>▸</span></button>
-              {#if showRecurringRoot}
-                <div class="task-tracker-submenu">
-                  <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={showRecurringClear}>{$t("tasks.panel.menuCleanRecurring")} <span class="submenu-arrow" class:rotated={recurringPanel === "clear"}>▸</span></button>
-                  <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={showRecurringEdit}>{$t("tasks.panel.menuEditRecurring")} <span class="submenu-arrow" class:rotated={recurringPanel === "edit"}>▸</span></button>
-                  {#if recurringPanel === "clear"}
-                    <div class="task-tracker-submenu task-tracker-submenu-nested">
-                      <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={clearRecurringAll}>{$t("tasks.panel.recurringAll")}</button>
-                      {#each getRecurringProjects() as proj (proj.id)}
-                        <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => clearRecurringByProj(proj.id)}>{proj.icon} {proj.name}</button>
-                      {/each}
-                      {#each getRecurringNames() as name (name)}
-                        <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => clearRecurringByTitle(name)}>📝 {name}</button>
-                      {/each}
-                    </div>
-                  {:else if recurringPanel === "edit"}
-                    <div class="task-tracker-submenu task-tracker-submenu-nested">
-                      {#each getRecurringParents() as rtask (rtask.id)}
-                        <button class="task-tracker-dropdown-item" role="menuitem" on:click|stopPropagation={() => editRecurringTask(rtask)}>🔄 {rtask.title}</button>
-                      {/each}
-                    </div>
-                  {/if}
-                </div>
-              {/if}
-            </div>
-          {/if}
-        </div>
-      </div>
-    </div>
-    <KanbanTabs />
-  {/if}
+  <!-- ═══════ ROW 3: MINI-KANBAN (STATUS TABS) ═══════ -->
+  <KanbanTabs />
 
-  {#if showSearch}
-    <div class="task-tracker-search-bar">
-      <input type="text" class="task-tracker-search-input" placeholder={$t("tasks.panel.search")} bind:value={searchQuery} />
-    </div>
-  {/if}
-
-
-
+  <!-- ═══════ BODY: EVENTS + TASK CARDS + COMPLETION STATE ═══════ -->
   <div class="task-tracker-body">
     {#if dayEvents.length > 0}
       <div class="task-tracker-events" role="region" aria-label={$t("tasks.panel.events")}>
@@ -743,20 +771,34 @@
         </div>
       </div>
     {/if}
+
     <div class="task-tracker-list">
       {#if filteredTasks.length === 0}
-        <div class="task-tracker-empty">
-          {#if !hasTasksForView || inboxMode}
+        {#if hasTasksForView && !inboxMode && !searchQuery && !activeProject}
+          <div class="task-tracker-empty-celebrate">
+            <div class="celebrate-ring" aria-hidden="true">
+              <span class="celebrate-spark spark-1">✦</span>
+              <span class="celebrate-spark spark-2">✧</span>
+              <span class="celebrate-spark spark-3">✦</span>
+              <span class="celebrate-spark spark-4">✧</span>
+              <div class="celebrate-circle">
+                <svg width="32" height="32" viewBox="0 0 28 28" fill="none">
+                  <path d="M7.5 14.5l4.5 4.5 8.8-9.2" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </div>
+            </div>
+            <div class="celebrate-title">{$t("tasks.panel.emptyDoneToday")}</div>
+            <div class="celebrate-subtitle">{$t("tasks.panel.emptyDoneSubtitle")}</div>
+          </div>
+        {:else}
+          <div class="task-tracker-empty">
             <div class="empty-illustration">{inboxMode ? "📥" : "✅"}</div>
             <div class="empty-title">{inboxMode ? $t("tasks.kanban.inbox") : $t("tasks.panel.empty")}</div>
             <div class="empty-subtitle">{inboxMode ? $t("tasks.panel.emptyInboxHint") : $t("tasks.panel.emptyHint")}</div>
             <button class="empty-cta" on:click={openCreateTask}>+ {$t("tasks.modal.newTask")}</button>
-          {:else}
-            <div class="empty-illustration">🌿</div>
-            <div class="empty-title">{$t("tasks.panel.emptyToday")}</div>
-          {/if}
-        </div>
-      {:else if showAllDates}
+          </div>
+        {/if}
+      {:else if showAllDates && sortMode === "time"}
         {#each taskGroups as dateGroup (dateGroup.dateUID)}
           <div class="task-date-group-header">
             <span class="date-group-label">{dateGroup.dateLabel}</span>

@@ -16,3 +16,4 @@ export const VIEW_TYPE_AI_ASK = "calendar-ai-ask";
 export const VIEW_TYPE_AI_EXTRACT = "calendar-ai-extract";
 
 export const TRIGGER_ON_OPEN = "calendar:open";
+export const TOGGLE_TASK_SIDEBAR_EVENT = "mcp:toggle-project-sidebar";

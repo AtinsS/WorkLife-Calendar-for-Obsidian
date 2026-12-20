@@ -519,7 +519,7 @@ describe("executeChatTool / create_note & append_note", () => {
   });
 
   it("creates the folder when missing and nests the note inside", async () => {
-    const { app, files, } = makeVaultApp();
+    const { app, files } = makeVaultApp();
     const res = await executeChatTool(app, {
       id: "1",
       name: "create_note",
@@ -793,7 +793,7 @@ describe("executeChatTool / vault tools", () => {
       args: { path: "Note", content: "# New\nfresh", mode: "replace" },
     });
     expect(res.output).toContain("Edited note");
-    const out = files.get("Note.md")!;
+    const out = files.get("Note.md") ?? "";
     expect(out).toContain("title: Keep");
     expect(out).toContain("# New");
     expect(out).not.toContain("# Old");
@@ -813,7 +813,7 @@ describe("executeChatTool / vault tools", () => {
         content: "new plan line",
       },
     });
-    const out = files.get("Plan.md")!;
+    const out = files.get("Plan.md") ?? "";
     expect(out).toContain("## Phase 1");
     expect(out).toContain("new plan line");
     expect(out).not.toContain("old plan");
@@ -829,7 +829,7 @@ describe("executeChatTool / vault tools", () => {
       args: { path: "Plan", mode: "section", heading: "Nope", content: "x" },
     });
     expect(res.output).toContain("Edited note");
-    const out = files.get("Plan.md")!;
+    const out = files.get("Plan.md") ?? "";
     expect(out).toContain("## Nope");
     expect(out).toContain("x");
     expect(out).toContain("# A");
@@ -845,7 +845,7 @@ describe("executeChatTool / vault tools", () => {
       args: { path: "Meta", set: { status: "done", rating: 5 }, remove: ["tags"] },
     });
     expect(res.output).toContain("Updated frontmatter");
-    const out = files.get("Meta.md")!;
+    const out = files.get("Meta.md") ?? "";
     expect(out).toContain("status: done");
     expect(out).toContain("rating: 5");
     expect(out).not.toContain("tags:");
@@ -1003,11 +1003,7 @@ describe("executeChatTool / workspace & daily note", () => {
         }),
       },
     };
-    return { app: app as never, files, opened, setActive: (p: string | null) => {
-      activeFile = p
-        ? { path: p, basename: p.replace(/\.md$/, "").split("/").pop() ?? p, extension: "md" }
-        : null;
-    } };
+    return { app: app as never, files, opened };
   }
 
   it("get_active_note reports the focused markdown file", async () => {
@@ -1071,8 +1067,7 @@ describe("executeChatTool / workspace & daily note", () => {
   });
 
   it("daily_note open uses the workspace leaf", async () => {
-    const { app, files, opened } = makeWorkspaceApp({ "2026-07-10.md": "# day\n" });
-    files.set("2026-07-10.md", "# day\n");
+    const { app, opened } = makeWorkspaceApp({ "2026-07-10.md": "# day\n" });
     const res = await executeChatTool(app, {
       id: "1",
       name: "daily_note",

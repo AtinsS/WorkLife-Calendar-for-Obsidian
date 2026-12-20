@@ -10,6 +10,8 @@ import { Notice, Platform, requestUrl } from "obsidian";
 /** Default release used for prebuilt Windows x64 binaries. */
 export const WHISPER_RELEASE_TAG = "b5907";
 export const WHISPER_WIN_X64_ZIP = `https://github.com/ggml-org/whisper.cpp/releases/download/${WHISPER_RELEASE_TAG}/whisper-bin-x64.zip`;
+export const WHISPER_WIN_X64_SHA256 =
+  "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b";
 
 /** Model catalog (Hugging Face ggerganov/whisper.cpp). */
 export const WHISPER_MODELS: Array<{ id: string; file: string; url: string; sizeHint: string }> = [
@@ -55,17 +57,38 @@ async function runPowershell(script: string): Promise<void> {
     exec: (cmd: string, cb: (err: Error | null, stdout: string, stderr: string) => void) => void;
   };
   await new Promise<void>((resolve, reject) => {
-    cp.exec(`powershell -NoProfile -ExecutionPolicy Bypass -Command ${quote(script)}`, (err, _out, stderr) => {
+    cp.exec(`powershell -NoProfile -NonInteractive -Command ${quote(script)}`, (err, _out, stderr) => {
       if (err) reject(new Error(stderr || err.message));
       else resolve();
     });
   });
 }
 
+/** Verify SHA-256 hex digest (Web Crypto in Electron, Node crypto fallback in tests/Node). */
+export async function verifySha256(bytes: Uint8Array, expectedHex: string): Promise<boolean> {
+  const normalized = expectedHex.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(normalized)) return false;
+  const subtle = typeof window !== "undefined" ? window.crypto?.subtle : undefined;
+  let actual: string;
+  if (subtle) {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const digest = new Uint8Array(await subtle.digest("SHA-256", copy.buffer));
+    actual = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+  } else {
+    const nodeCrypto = (await import("crypto")) as unknown as {
+      createHash(alg: string): { update(data: Uint8Array): { digest(enc: "hex"): string } };
+    };
+    actual = nodeCrypto.createHash("sha256").update(bytes).digest("hex");
+  }
+  return actual === normalized;
+}
+
 async function downloadFile(
   url: string,
   destPath: string,
   onProgress?: (pct: number) => void,
+  expectedSha256?: string,
 ): Promise<void> {
   const fs = (await import("fs")) as unknown as {
     mkdirSync(dir: string, o?: { recursive?: boolean }): void;
@@ -83,6 +106,12 @@ async function downloadFile(
   onProgress?.(85);
   const body = resp.arrayBuffer;
   const bytes = new Uint8Array(body);
+  if (expectedSha256) {
+    const ok = await verifySha256(bytes, expectedSha256);
+    if (!ok) {
+      throw new Error(`Checksum mismatch for ${url}`);
+    }
+  }
   fs.writeFileSync(destPath, bytes);
   onProgress?.(100);
 }
@@ -156,7 +185,12 @@ export async function installWhisperStack(opts: {
   const existingBin = await findWhisperServer(extractDir);
   if (!fs.existsSync(existingBin)) {
     progress(`Downloading whisper-server (${WHISPER_RELEASE_TAG})…`);
-    await downloadFile(WHISPER_WIN_X64_ZIP, zipPath, (p) => progress(`Downloading binaries ${p}%`));
+    await downloadFile(
+      WHISPER_WIN_X64_ZIP,
+      zipPath,
+      (p) => progress(`Downloading binaries ${p}%`),
+      WHISPER_WIN_X64_SHA256,
+    );
     progress("Extracting…");
     fs.mkdirSync(extractDir, { recursive: true });
     await runPowershell(

@@ -66,7 +66,7 @@ export class ChatToolsModal extends CustomModal {
         const localized = tRaw(descKey);
         const short =
           localized === descKey
-            ? (tool.description || "").split(/(?<=\.)\s/)[0]
+            ? ((tool.description || "").match(/^[^.]*\./)?.[0] || tool.description || "").trim()
             : localized;
         if (short) textWrap.createDiv({ cls: "ai-tools-row-desc", text: short });
 

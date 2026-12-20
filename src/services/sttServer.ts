@@ -1,5 +1,6 @@
 import { Notice, Platform, requestUrl } from "obsidian";
 import { withTimeout } from "./pageFetch";
+import { errorMessage } from "../utils/sanitize";
 
 export interface SttServerConfig {
   /** Path to whisper-server (or `server`) binary. */
@@ -59,7 +60,11 @@ export function sttServerBaseUrl(cfg: Pick<SttServerConfig, "host" | "port">): s
   return `http://${host}:${port}`;
 }
 
-const log = (...args: unknown[]) => console.log("[stt-server]", ...args);
+function chunkToText(chunk: unknown): string {
+  if (typeof chunk === "string") return chunk;
+  if (chunk instanceof Uint8Array) return new TextDecoder().decode(chunk);
+  return "";
+}
 
 /** Probe whisper.cpp server (`/health`) — short timeout so the UI never hangs. */
 export async function checkSttServer(baseUrl: string): Promise<{ ok: boolean; detail: string }> {
@@ -72,14 +77,11 @@ export async function checkSttServer(baseUrl: string): Promise<{ ok: boolean; de
       1200,
     );
     if (resp.status > 0 && resp.status < 500) {
-      log("probe ok", url, resp.status);
       return { ok: true, detail: `HTTP ${resp.status}` };
     }
-    log("probe status", url, resp.status);
     return { ok: false, detail: `HTTP ${resp.status}` };
   } catch (e) {
-    const detail = e instanceof Error ? e.message : String(e);
-    log("probe fail", url, detail);
+    const detail = errorMessage(e);
     return { ok: false, detail };
   }
 }
@@ -92,13 +94,10 @@ export async function ensureSttServerRunning(cfg: SttServerConfig): Promise<bool
   const base = sttServerBaseUrl(cfg);
   const health = await checkSttServer(base);
   if (health.ok) return true;
-  log("ensureSttServerRunning: down, spawning", base);
   return startSttServer(cfg);
 }
 
 export async function startSttServer(cfg: SttServerConfig): Promise<boolean> {
-  log("startSttServer", { bin: cfg.bin, model: cfg.model, host: cfg.host, port: cfg.port });
-
   if (!Platform.isDesktop) {
     new Notice("Voice server start is desktop-only. Launch whisper-server manually.");
     return false;
@@ -106,7 +105,6 @@ export async function startSttServer(cfg: SttServerConfig): Promise<boolean> {
   const bin = (cfg.bin || "").trim();
   const model = (cfg.model || "").trim();
   if (!bin || !model) {
-    log("missing bin/model");
     new Notice("Set whisper-server binary and model paths first.");
     return false;
   }
@@ -115,41 +113,34 @@ export async function startSttServer(cfg: SttServerConfig): Promise<boolean> {
   try {
     const fs = (await import("fs")) as unknown as { existsSync(p: string): boolean };
     if (!fs.existsSync(bin)) {
-      log("bin missing", bin);
       new Notice(`whisper-server not found:\n${bin}`);
       return false;
     }
     if (!fs.existsSync(model)) {
-      log("model missing", model);
       new Notice(`Model not found:\n${model}`);
       return false;
     }
     // Non-ASCII install paths crash whisper-server.exe on model load (0xC0000409).
-    // eslint-disable-next-line no-control-regex -- printable ASCII only
     if (/[^ -~]/.test(bin) || /[^ -~]/.test(model)) {
-      log("non-ascii path", bin, model);
       new Notice(
         "whisper-server needs an ASCII-only path (no Cyrillic). Move it to e.g. C:\\worklife-whisper or V:\\whisper.",
       );
       return false;
     }
-  } catch (e) {
-    log("fs check failed", e);
+  } catch {
+    /* ignore */
   }
 
   const base = sttServerBaseUrl(cfg);
-  log("base", base);
 
   // Already up? Don't spawn a second copy. Timeouts keep this fast (~1s).
   const existing = await checkSttServer(base);
   if (existing.ok) {
-    log("already running");
     new Notice(`Local STT server already running on ${base}`);
     return true;
   }
 
   if (isSttServerRunning()) {
-    log("handle exists but port dead");
     new Notice("Local STT server process is already spawned.");
     return true;
   }
@@ -168,8 +159,7 @@ export async function startSttServer(cfg: SttServerConfig): Promise<boolean> {
       ) => ChildProcessLike;
     };
     spawnFn = cp.spawn;
-  } catch (e) {
-    log("child_process missing", e);
+  } catch {
     new Notice("child_process is unavailable in this environment.");
     return false;
   }
@@ -192,8 +182,6 @@ export async function startSttServer(cfg: SttServerConfig): Promise<boolean> {
       /* ignore */
     }
 
-    log("spawn", bin, args.join(" "), "cwd=", cwd);
-
     // Detached + cwd next to the exe so ggml-*.dll load correctly.
     // stdio to a log file (not "ignore") — we need crash reasons.
     const out = fs.createWriteStream(logPath);
@@ -204,15 +192,14 @@ export async function startSttServer(cfg: SttServerConfig): Promise<boolean> {
       cwd,
     });
     child = proc;
-    log("pid", proc.pid, "log=", logPath);
     try {
       (proc as unknown as { stdout?: { on(e: string, cb: (c: unknown) => void): void } }).stdout?.on(
         "data",
-        (c: unknown) => out.write(String(c)),
+        (c: unknown) => out.write(chunkToText(c)),
       );
       (proc as unknown as { stderr?: { on(e: string, cb: (c: unknown) => void): void } }).stderr?.on(
         "data",
-        (c: unknown) => out.write(String(c)),
+        (c: unknown) => out.write(chunkToText(c)),
       );
     } catch {
       /* ignore */
@@ -224,9 +211,8 @@ export async function startSttServer(cfg: SttServerConfig): Promise<boolean> {
     }
 
     proc.on("error", (err: unknown) => {
-      log("spawn error", err);
       try {
-        out.write(`ERROR ${String(err)}\n`);
+        out.write(`ERROR ${errorMessage(err)}\n`);
         out.end();
       } catch {
         /* ignore */
@@ -234,9 +220,9 @@ export async function startSttServer(cfg: SttServerConfig): Promise<boolean> {
       if (child === proc) child = null;
     });
     proc.on("exit", (code?: unknown) => {
-      log("exited", code);
       try {
-        out.write(`EXIT ${String(code)}\n`);
+        const codeStr = typeof code === "number" || typeof code === "string" ? String(code) : "unknown";
+        out.write(`EXIT ${codeStr}\n`);
         out.end();
       } catch {
         /* ignore */
@@ -246,9 +232,8 @@ export async function startSttServer(cfg: SttServerConfig): Promise<boolean> {
 
     // ~4s max wait (6 × 700ms) — then return; model may still be loading.
     for (let i = 0; i < 6; i++) {
-      await new Promise((r) => setTimeout(r, 700));
+      await new Promise((r) => window.setTimeout(r, 700));
       const health = await checkSttServer(base);
-      log(`poll ${i + 1}/6`, health);
       if (health.ok) {
         new Notice(`Local STT server running on ${base}`);
         return true;
@@ -259,9 +244,8 @@ export async function startSttServer(cfg: SttServerConfig): Promise<boolean> {
     );
     return true;
   } catch (e) {
-    log("start failed", e);
     child = null;
-    new Notice(e instanceof Error ? e.message : String(e));
+    new Notice(errorMessage(e));
     return false;
   }
 }

@@ -706,10 +706,10 @@ export class AiAskChat {
   private autoGrowInput(): void {
     const el = this.inputEl;
     if (!el) return;
-    el.style.height = "auto";
+    el.setCssProps({ height: "auto" });
     // Keep in sync with `max-height` on `.ai-ask-composer-shell .ai-ask-input`.
     const max = Math.min(420, Math.round(window.innerHeight * 0.45));
-    el.style.height = `${Math.min(el.scrollHeight, max)}px`;
+    el.setCssProps({ height: `${Math.min(el.scrollHeight, max)}px` });
     el.style.overflowY = el.scrollHeight > max ? "auto" : "hidden";
     if (this.sendBtn && !this.isRunning) {
       this.sendBtn.disabled = !el.value.trim();
@@ -903,7 +903,6 @@ export class AiAskChat {
       if (opts.voskEnabled !== false) {
         try {
           this.setStatus(tRaw("ai.askQa.micTranscribing"), "busy");
-          console.log("[stt] trying vosk…");
           text = await transcribeWithVosk({
             blob,
             lang: opts.voskLang === "en" ? "en" : "ru",
@@ -911,17 +910,14 @@ export class AiAskChat {
             modelUrl: opts.voskModelUrl || undefined,
             onProgress: (status) => this.setStatus(status, "busy"),
           });
-          console.log("[stt] vosk →", JSON.stringify(text?.slice?.(0, 80) ?? text));
         } catch (e) {
           lastErr = errorMessage(e);
-          console.log("[stt] vosk failed:", lastErr);
           text = "";
         }
       }
 
       if (!text) {
         try {
-          console.log("[stt] trying whisper-server…");
           // Auto-start local whisper if paths exist and the port is dead.
           const sOpts = get(settings) as {
             sttServerBin?: string;
@@ -944,17 +940,14 @@ export class AiAskChat {
             model: (opts.sttModel || "").trim() || "whisper-1",
             langIso: detectSpeechLangIso(get(locale)),
           });
-          console.log("[stt] whisper →", JSON.stringify(text?.slice?.(0, 80) ?? text));
         } catch (e) {
           lastErr = lastErr || errorMessage(e);
-          console.log("[stt] whisper failed:", errorMessage(e));
           text = "";
         }
       }
 
       if (!text && opts.sttWasmEnabled === true) {
         try {
-          console.log("[stt] trying wasm whisper…");
           text = await transcribeWithWasm({
             blob,
             model: opts.sttWasmModel || "Xenova/whisper-tiny",
@@ -963,7 +956,6 @@ export class AiAskChat {
           });
         } catch (e) {
           lastErr = lastErr || errorMessage(e);
-          console.log("[stt] wasm failed:", errorMessage(e));
           text = "";
         }
       }

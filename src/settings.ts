@@ -33,7 +33,7 @@ import {
   installWhisperStack,
   notifyInstallResult,
 } from "./services/sttInstall";
-import { checkForPluginUpdate, fetchLatestRelease, updatePluginNow, compareVersions, pluginUpdateInfo } from "./services/updateCheck";
+import { checkForPluginUpdate, fetchLatestRelease, openPluginRelease, compareVersions, pluginUpdateInfo } from "./services/updateCheck";
 import {
   type ICalendarSubscription,
   subscriptionStatus,
@@ -104,6 +104,8 @@ export interface ISettings {
 
   /** Видимость переключателя Задачи/Канбан/Расписание/Привычки */
   viewSwitcherMode?: "everywhere" | "desktop" | "mobile" | "hidden";
+  /** Порядок вкладок в переключателе видов (drag & drop) */
+  viewSwitcherOrder?: string[];
   /** Kanban board shown when the Kanban view opens ("default" = built-in status board). */
   defaultKanbanBoardId?: string;
 
@@ -370,6 +372,7 @@ export const defaultSettings = Object.freeze({
   habitLogCleanupThreshold: 1000,
   weightControlEnabled: true,
   viewSwitcherMode: "everywhere" as const,
+  viewSwitcherOrder: ["tasks", "kanban", "schedule", "habits"],
   defaultKanbanBoardId: "default",
 
   syncToVault: true,
@@ -850,7 +853,7 @@ export class CalendarSettingsTab extends PluginSettingTab {
           btn.setDisabled(!enabled);
           btn.buttonEl.toggleClass("is-disabled", !enabled);
           btn.buttonEl.toggleClass("mod-cta", enabled);
-          btn.setButtonText(tRaw("settings.update.updateNow"));
+          btn.setButtonText(tRaw("settings.update.openRelease"));
         };
         setEnabled(Boolean(get(pluginUpdateInfo).version));
         const unsub = pluginUpdateInfo.subscribe((info) => {
@@ -858,8 +861,6 @@ export class CalendarSettingsTab extends PluginSettingTab {
         });
         btn.onClick(async () => {
           if (btn.disabled) return;
-          btn.setDisabled(true);
-          btn.setButtonText(tRaw("settings.update.updating"));
           try {
             const latest = await fetchLatestRelease();
             const current = this.plugin.manifest.version;
@@ -871,19 +872,9 @@ export class CalendarSettingsTab extends PluginSettingTab {
               new Notice(tRaw("settings.update.upToDate", { version: current }));
               return;
             }
-            const result = await updatePluginNow(this.plugin, latest);
-            if (result.ok) {
-              new Notice(tRaw("settings.update.updateSuccess", { version: latest.version }));
-              if (result.error === "reload-required") {
-                new Notice(tRaw("settings.update.reloadRequired"));
-              }
-            } else {
-              new Notice(`${tRaw("settings.update.updateFailed")}: ${result.error || ""}`);
-            }
+            openPluginRelease(latest);
           } catch {
-            new Notice(tRaw("settings.update.updateFailed"));
-          } finally {
-            setEnabled(Boolean(get(pluginUpdateInfo).version));
+            new Notice(tRaw("settings.update.checkFailed"));
           }
         });
         void unsub;
@@ -2344,6 +2335,7 @@ export class CalendarSettingsTab extends PluginSettingTab {
       desc: tRaw("settings.sync.sectionLanDesc"),
       icon: "wifi",
     });
+    this.note(card, tRaw("settings.sync.lanSecurityNote"), "wl-settings-note");
 
     new Setting(card)
       .setName(tRaw("settings.sync.lanEnabled"))
@@ -2679,6 +2671,8 @@ export class CalendarSettingsTab extends PluginSettingTab {
           this.plugin.notificationService?.restart();
         });
       });
+
+    this.note(ntfy, tRaw("settings.notifications.ntfyPrivacyNote"), "wl-settings-note");
 
     new Setting(ntfy)
       .setName(tRaw("settings.notifications.ntfyTopic"))
@@ -3201,7 +3195,6 @@ export class CalendarSettingsTab extends PluginSettingTab {
             .setCta()
             .onClick(async () => {
               const installDir = (this.plugin.options.sttInstallDir || "").trim() || "C:\\worklife-whisper";
-              // eslint-disable-next-line no-control-regex -- ASCII-only path check
               if (/[^ -~]/.test(installDir)) {
                 new Notice(tRaw("settings.ai.sttInstallDirAscii"));
                 return;

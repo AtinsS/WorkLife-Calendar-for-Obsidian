@@ -81,7 +81,7 @@ export function bindExternalLinks(app: App, root: HTMLElement): () => void {
   const onClick = (e: MouseEvent) => {
     const el = e.target as HTMLElement | null;
     const a = el?.closest?.("a");
-    if (!(a instanceof HTMLAnchorElement)) return;
+    if (!a || !a.instanceOf(HTMLAnchorElement)) return;
     const href = a.getAttribute("href") || a.href || "";
     if (!isExternalUrl(href)) return;
     e.preventDefault();

@@ -57,12 +57,6 @@ let voskMod: VoskBrowserModule | null = null;
 let modelPromise: Promise<VoskModel> | null = null;
 let activeLang = "";
 
-function runtimeImport(url: string): Promise<unknown> {
-  // eslint-disable-next-line no-new-func -- keep CDN import out of the Rollup graph
-  const dynamicImport = new Function("u", "return import(u)") as (u: string) => Promise<unknown>;
-  return dynamicImport(url);
-}
-
 /** Load a classic UMD script (vosk-browser attaches `global.Vosk`). */
 function loadScript(url: string): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -114,22 +108,20 @@ async function loadVoskBrowser(): Promise<VoskBrowserModule> {
     try {
       // UMD build → script tag sets window.Vosk (import() does not).
       await loadScript(url);
-      const api = apiFromGlobal() || extractVoskApi(await runtimeImport(url).catch(() => null));
+      const api = apiFromGlobal();
       if (api) {
         voskMod = api;
-        console.log("[vosk] loaded from", url);
         return api;
       }
       lastErr = "createModel missing after script load";
     } catch (e) {
       lastErr = e instanceof Error ? e.message : String(e);
-      console.log("[vosk] load fail", url, lastErr);
     }
   }
   throw new Error(`Vosk browser lib failed to load: ${lastErr}`);
 }
 
-/** Download model zip via requestUrl (CORS-safe) with fetch fallback + mirrors. */
+/** Download model zip via Obsidian requestUrl (CORS-safe) with mirrors. */
 async function downloadModel(
   urls: string[],
   onProgress?: ProgressFn,
@@ -142,26 +134,11 @@ async function downloadModel(
       const resp = await requestUrl({ url, method: "GET", throw: true });
       const buf = resp.arrayBuffer;
       if (buf && buf.byteLength > 1_000_000) {
-        console.log("[vosk] model downloaded from", url, buf.byteLength);
         return buf;
       }
       lastErr = `too small (${buf?.byteLength ?? 0}) from ${url}`;
     } catch (e) {
       lastErr = e instanceof Error ? e.message : String(e);
-      console.log("[vosk] requestUrl fail", url, lastErr);
-      try {
-        const resp = await fetch(url);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const buf = await resp.arrayBuffer();
-        if (buf.byteLength > 1_000_000) {
-          console.log("[vosk] model fetched from", url, buf.byteLength);
-          return buf;
-        }
-        lastErr = `too small (${buf.byteLength}) from ${url}`;
-      } catch (e2) {
-        lastErr = e2 instanceof Error ? e2.message : String(e2);
-        console.log("[vosk] fetch fail", url, lastErr);
-      }
     }
   }
   throw new Error(`Vosk model download failed: ${lastErr}`);
@@ -177,7 +154,9 @@ async function loadLocalModelFile(path: string): Promise<ArrayBuffer> {
     throw new Error(`Vosk model not found: ${path}`);
   }
   const u8 = fs.readFileSync(path);
-  return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) as ArrayBuffer;
+  const copy = new Uint8Array(u8.byteLength);
+  copy.set(u8);
+  return copy.buffer;
 }
 
 export interface VoskSource {
@@ -199,7 +178,6 @@ async function resolveModelUrl(src: VoskSource): Promise<string> {
   if (local) {
     src.onProgress?.("Loading Vosk model from file…");
     const buf = await loadLocalModelFile(local);
-    console.log("[vosk] model from file", local, buf.byteLength);
     return URL.createObjectURL(new Blob([buf], { type: "application/zip" }));
   }
 
@@ -225,13 +203,12 @@ async function resolveModelUrl(src: VoskSource): Promise<string> {
           new Response(buf.slice(0), { headers: { "Content-Type": "application/zip" } }),
         );
       }
-    } catch (e) {
-      console.log("[vosk] cache put failed", e);
+    } catch {
+      /* cache write best-effort */
     }
     src.onProgress?.("Vosk model ready");
     return URL.createObjectURL(new Blob([buf], { type: "application/zip" }));
   } catch (e) {
-    console.log("[vosk] model unavailable", e);
     throw e instanceof Error ? e : new Error(String(e));
   }
 }
@@ -239,7 +216,7 @@ async function resolveModelUrl(src: VoskSource): Promise<string> {
 export async function getVoskModel(src: VoskSource): Promise<VoskModel> {
   const lang: VoskLang = src.lang === "en" ? "en" : "ru";
   const cacheId = `${lang}|${(src.modelPath || "").trim()}|${(src.modelUrl || "").trim()}`;
-  if (modelPromise && activeLang === cacheId) return modelPromise;
+  if (modelPromise !== null && activeLang === cacheId) return modelPromise;
 
   activeLang = cacheId;
   modelPromise = (async () => {
@@ -289,13 +266,16 @@ export function floatTo16BitPcm(input: Float32Array): Int16Array {
 }
 
 async function finishRecognizer(rec: VoskRecognizer): Promise<string> {
-  let result: { text?: string } = { text: "" };
+  let raw: unknown = null;
   if (typeof rec.getFinalResult === "function") {
-    result = (await rec.getFinalResult()) as { text?: string };
+    raw = await rec.getFinalResult();
   } else if (typeof rec.getResult === "function") {
-    result = (await rec.getResult()) as { text?: string };
+    raw = await rec.getResult();
   }
-  return String(result?.text || "").trim();
+  if (raw && typeof raw === "object" && "text" in raw && typeof (raw as { text?: unknown }).text === "string") {
+    return (raw as { text: string }).text.trim();
+  }
+  return "";
 }
 
 export async function transcribeWithVosk(opts: {

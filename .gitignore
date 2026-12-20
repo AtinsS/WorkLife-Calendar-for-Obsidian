@@ -8,3 +8,4 @@ main.js
 distill_query.mjs
 distill_guery2.mjs
 tools/obsidian-review/node_modules/
+app.js

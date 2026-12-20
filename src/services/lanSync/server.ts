@@ -270,7 +270,7 @@ export class LanSyncServer {
         if (body.batchId) {
           this.deltaCache.set(body.batchId, result);
           if (this.deltaCache.size > 64) {
-            const oldest = this.deltaCache.keys().next().value;
+            const oldest = Array.from(this.deltaCache.keys())[0];
             if (oldest !== undefined) this.deltaCache.delete(oldest);
           }
         }

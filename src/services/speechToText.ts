@@ -1,4 +1,5 @@
 import { requestUrl } from "obsidian";
+import { errorMessage } from "../utils/sanitize";
 
 /**
  * Speech → text for the AI chat composer.
@@ -508,7 +509,7 @@ async function transcribeViaFetch(
   const resp = await window
     .fetch(endpoint, { method: "POST", headers, body })
     .catch((e: unknown) => {
-      throw new SttError("network", e instanceof Error ? e.message : String(e));
+      throw new SttError("network", errorMessage(e));
     });
   const text = await resp.text().catch(() => "");
   let json: unknown = null;

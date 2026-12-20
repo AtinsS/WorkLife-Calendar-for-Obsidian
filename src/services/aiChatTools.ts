@@ -51,7 +51,7 @@ const MAX_EXTRACT_CREATE = 20;
 const MAX_SUBTASKS = 12;
 
 /** Result fed back to the model; `notice` is the short localized toast for the user. */
-export interface ChatToolResult {
+interface ChatToolResult {
   output: string;
   notice?: string;
   /** Inverse of a write tool — chat Undo reverts the whole last tool batch. */
@@ -830,7 +830,7 @@ export const CHAT_TOOLS: AiToolDefinition[] = [
 ];
 
 /** UI grouping for the chat tools modal — not shown as one flat list. */
-export interface ChatToolGroup {
+interface ChatToolGroup {
   id: string;
   /** i18n key under `ai.askQa` for the group title. */
   labelKey: string;
@@ -1011,7 +1011,7 @@ function updateTaskTool(args: Record<string, unknown>): ChatToolResult {
       const date = normalizeAiDate(args.date);
       if (!date) {
         return {
-          output: `Error: invalid date "${String(args.date)}" — use YYYY-MM-DD, or ""/"none"/null to clear the date.`,
+          output: `Error: invalid date "${str(args.date)}" — use YYYY-MM-DD, or ""/"none"/null to clear the date.`,
         };
       }
       patch.dateUID = setDateUID(task.dateUID, date) ?? `day-${date}`;
@@ -1026,7 +1026,7 @@ function updateTaskTool(args: Record<string, unknown>): ChatToolResult {
       const scheduledTime = normalizeAiTime(args.scheduledTime);
       if (!scheduledTime) {
         return {
-          output: `Error: invalid scheduledTime "${String(args.scheduledTime)}" — use HH:MM, or ""/"none"/null to clear.`,
+          output: `Error: invalid scheduledTime "${str(args.scheduledTime)}" — use HH:MM, or ""/"none"/null to clear.`,
         };
       }
       patch.scheduledTime = scheduledTime;
@@ -1039,7 +1039,7 @@ function updateTaskTool(args: Record<string, unknown>): ChatToolResult {
       const endTime = normalizeAiTime(args.endTime);
       if (!endTime) {
         return {
-          output: `Error: invalid endTime "${String(args.endTime)}" — use HH:MM, or ""/"none"/null to clear.`,
+          output: `Error: invalid endTime "${str(args.endTime)}" — use HH:MM, or ""/"none"/null to clear.`,
         };
       }
       patch.endTime = endTime;
@@ -1052,7 +1052,7 @@ function updateTaskTool(args: Record<string, unknown>): ChatToolResult {
     if (isClearValue(args.estimatedMinutes)) {
       patch.estimatedTime = undefined;
     } else {
-      const mins = normalizeAiMinutes(args.estimatedMinutes ?? args.estimated);
+      const mins = normalizeAiMinutes(args.estimatedMinutes);
       patch.estimatedTime = mins ?? undefined;
     }
   }
@@ -1647,7 +1647,14 @@ function parseFrontmatterBlock(content: string): FrontmatterParts {
       while (j < lines.length) {
         const item = lines[j].match(/^\s+-\s+(.*)$/);
         if (!item) break;
-        items.push(String(parseSimpleYamlValue(item[1])));
+        const parsedVal = parseSimpleYamlValue(item[1]);
+        const valStr =
+          typeof parsedVal === "string"
+            ? parsedVal
+            : parsedVal === null || parsedVal === undefined
+              ? ""
+              : JSON.stringify(parsedVal);
+        items.push(valStr);
         j++;
       }
       if (items.length > 0) {
@@ -1667,7 +1674,7 @@ function parseFrontmatterBlock(content: string): FrontmatterParts {
 
 function serializeYamlScalar(v: unknown): string {
   if (typeof v === "number" || typeof v === "boolean") return String(v);
-  const s = String(v);
+  const s = typeof v === "string" ? v : v === null || v === undefined ? "" : JSON.stringify(v);
   if (s === "" || /[:#{}[\],&*?|<>=!%@`]/.test(s) || /^\s|\s$/.test(s) || s.includes("\n")) {
     return JSON.stringify(s);
   }
@@ -1939,6 +1946,10 @@ function listFolderTool(app: App, args: Record<string, unknown>): ChatToolResult
     if (!folder) return true;
     return p.startsWith(prefix);
   });
+  const rootLabel = folder || "(vault root)";
+  if (files.length === 0) {
+    return { output: `No markdown notes under "${rootLabel}".` };
+  }
   // Folder labels: parent path of each file under the requested folder.
   const folders = new Set<string>();
   for (const f of files) {
@@ -1952,22 +1963,21 @@ function listFolderTool(app: App, args: Record<string, unknown>): ChatToolResult
       }
     }
   }
-  const rootLabel = folder || "(vault root)";
   const lines: string[] = [`Folder tree: ${rootLabel} (depth=${depth})`];
-  type Node = { name: string; path: string; children: Map<string, Node>; files: string[] };
-  const root: Node = { name: rootLabel, path: folder, children: new Map(), files: [] };
+  type Node = { name: string; children: Map<string, Node>; files: string[] };
+  const root: Node = { name: rootLabel, children: new Map(), files: [] };
   const ensure = (dirPath: string): Node => {
     const relParts = folder
       ? dirPath.slice(folder.length).replace(/^\//, "").split("/").filter(Boolean)
       : dirPath.split("/").filter(Boolean);
     let cur = root;
-    let acc = folder;
     for (const part of relParts) {
-      acc = acc ? `${acc}/${part}` : part;
-      if (!cur.children.has(part)) {
-        cur.children.set(part, { name: part, path: acc, children: new Map(), files: [] });
+      let next = cur.children.get(part);
+      if (!next) {
+        next = { name: part, children: new Map(), files: [] };
+        cur.children.set(part, next);
       }
-      cur = cur.children.get(part)!;
+      cur = next;
     }
     return cur;
   };
@@ -1994,9 +2004,6 @@ function listFolderTool(app: App, args: Record<string, unknown>): ChatToolResult
     }
   };
   render(root, 0, 0);
-  if (files.length === 0 && folders.size === 0) {
-    return { output: `No markdown notes under "${rootLabel}".` };
-  }
   const extra = files.length > 80 ? `\n(${files.length} notes total, tree truncated for display)` : "";
   return { output: truncate(lines.join("\n") + extra) };
 }
@@ -2064,7 +2071,7 @@ function activeMarkdownFile(app: App): TFileClass | null {
     if (isMdFile(viewFile)) return viewFile;
     const getActive = (app.workspace as { getActiveFile?: () => TFileClass | null }).getActiveFile;
     if (typeof getActive === "function") {
-      const f = getActive.call(app.workspace);
+      const f: unknown = getActive.call(app.workspace);
       if (isMdFile(f)) return f;
     }
   } catch {
@@ -2121,31 +2128,28 @@ function formatIsoDate(dateStr: string, format: string): string {
 }
 
 /** Expected path for a daily note, preferring Daily Notes / Periodic Notes settings. */
-async function dailyNotePath(_app: App, dateStr: string): Promise<{ path: string; via: string }> {
+async function dailyNotePath(dateStr: string): Promise<string> {
   const hasHost =
     typeof window !== "undefined" &&
     !!(window as { app?: { internalPlugins?: unknown } }).app?.internalPlugins;
-  if (!hasHost) {
-    return { path: normalizePath(`${dateStr}.md`), via: "iso-fallback" };
-  }
+  if (!hasHost) return normalizePath(`${dateStr}.md`);
   try {
     const dni = await import("obsidian-daily-notes-interface");
     const settings = dni.getDailyNoteSettings?.() ?? {};
     const folder = (settings.folder ?? "").replace(/^\/+|\/+$/g, "");
     const format = settings.format || "YYYY-MM-DD";
     const name = formatIsoDate(dateStr, format);
-    const path = normalizePath(folder ? `${folder}/${name}.md` : `${name}.md`);
-    return { path, via: "daily-notes-settings" };
+    return normalizePath(folder ? `${folder}/${name}.md` : `${name}.md`);
   } catch {
-    return { path: normalizePath(`${dateStr}.md`), via: "iso-fallback" };
+    return normalizePath(`${dateStr}.md`);
   }
 }
 
 async function dailyNoteTool(app: App, args: Record<string, unknown>): Promise<ChatToolResult> {
   const dateStr = normalizeAiDate(args.date) ?? fmtDate(new Date());
   const action = str(args.action).toLowerCase() || "resolve";
-  const { path } = await dailyNotePath(app, dateStr);
-  let file =
+  const path = await dailyNotePath(dateStr);
+  const file =
     (app.vault.getAbstractFileByPath(path) as TFileClass | null) ??
     findNote(app, path) ??
     findNote(app, dateStr);
@@ -2157,12 +2161,12 @@ async function dailyNoteTool(app: App, args: Record<string, unknown>): Promise<C
     try {
       const folder = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
       if (folder) await ensureFolder(app, folder);
-      file = await app.vault.create(path, `# ${dateStr}\n`);
+      const created = await app.vault.create(path, `# ${dateStr}\n`);
       return {
-        output: `Created daily note: ${file.path}`,
-        notice: tRaw("ai.tools.noteCreated", { title: file.path }),
+        output: `Created daily note: ${created.path}`,
+        notice: tRaw("ai.tools.noteCreated", { title: created.path }),
         undo: async () => {
-          const live = app.vault.getAbstractFileByPath(file!.path);
+          const live = app.vault.getAbstractFileByPath(created.path);
           if (isMdFile(live)) await app.fileManager.trashFile(live);
         },
       };
@@ -2927,7 +2931,7 @@ async function extractTasksTool(app: App, args: Record<string, unknown>): Promis
   };
 }
 
-async function generateSubtasksTool(_app: App, args: Record<string, unknown>): Promise<ChatToolResult> {
+async function generateSubtasksTool(args: Record<string, unknown>): Promise<ChatToolResult> {
   const query = str(args.taskId);
   const task = findTask(query);
   if (!task) return { output: taskNotFound(query) };
@@ -3017,11 +3021,10 @@ async function summarizeNotesTool(app: App, args: Record<string, unknown>): Prom
   const { buildSummarySystem, normalizeSummaryStyle } = await import("./summaryStyle");
   const { streamAiChat } = await import("./aiProvider");
   const style = normalizeSummaryStyle(args.style);
-  const opts = runtime.opts as { aiSummaryPrompt?: string; aiSummaryStyle?: string; aiSummaryStyleCustom?: string };
   const system = buildSummarySystem({
     style,
-    extraPrompt: opts.aiSummaryPrompt,
-    customStyle: opts.aiSummaryStyleCustom,
+    extraPrompt: runtime.opts.aiSummaryPrompt,
+    customStyle: runtime.opts.aiSummaryStyleCustom,
   });
 
   try {
@@ -3066,7 +3069,7 @@ export async function executeChatTool(app: App, call: AiToolCall): Promise<ChatT
       case "extract_tasks":
         return await extractTasksTool(app, args);
       case "generate_subtasks":
-        return await generateSubtasksTool(app, args);
+        return await generateSubtasksTool(args);
       case "summarize_notes":
         return await summarizeNotesTool(app, args);
       case "search_notes":

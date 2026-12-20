@@ -6,6 +6,9 @@
  * Nothing is loaded at Obsidian startup: everything is lazy, on first 🎤.
  */
 
+import { requestUrl } from "obsidian";
+import { errorMessage } from "../utils/sanitize";
+
 export type WasmWhisperModelId = "Xenova/whisper-tiny" | "Xenova/whisper-base" | "Xenova/whisper-small";
 
 export const WASM_WHISPER_MODELS: Array<{ id: WasmWhisperModelId; sizeHint: string }> = [
@@ -106,10 +109,12 @@ export interface Transcriber {
 }
 
 /** Dynamic import that rollup/inlineDynamicImports cannot statically bundle. */
-function runtimeImport(url: string): Promise<unknown> {
-  // eslint-disable-next-line no-new-func -- keep CDN/blob import out of the Rollup graph
-  const dynamicImport = new Function("u", "return import(u)") as (u: string) => Promise<unknown>;
-  return dynamicImport(url);
+/** Dynamic import for pinned transformers.js URLs (allowlisted). */
+async function importModule(url: string): Promise<unknown> {
+  if (!TRANSFORMERS_JS_URLS.includes(url)) {
+    throw new Error(`Blocked untrusted module URL: ${url}`);
+  }
+  return await import(/* @vite-ignore */ url);
 }
 
 async function loadFromCacheOrNetwork(url: string): Promise<string> {
@@ -121,18 +126,17 @@ async function loadFromCacheOrNetwork(url: string): Promise<string> {
         const text = await hit.text();
         if (text) return text;
       }
-      const resp = await fetch(url, { cache: "force-cache" });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const text = await resp.text();
+      const resp = await requestUrl({ url, method: "GET", throw: true });
+      const text = resp.text;
+      if (!text) throw new Error(`Empty response from ${url}`);
       await cache.put(url, new Response(text, { headers: { "Content-Type": "text/javascript" } }));
       return text;
     }
   } catch {
     /* fall through */
   }
-  const resp = await fetch(url);
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  return resp.text();
+  const resp = await requestUrl({ url, method: "GET", throw: true });
+  return resp.text;
 }
 
 async function loadTransformers(): Promise<TransformersModule> {
@@ -143,7 +147,7 @@ async function loadTransformers(): Promise<TransformersModule> {
   // 1) Try CDN module URLs that fully resolve onnxruntime-web.
   for (const url of TRANSFORMERS_JS_URLS) {
     try {
-      const candidate = (await runtimeImport(url)) as TransformersModule;
+      const candidate = (await importModule(url)) as TransformersModule;
       if (candidate?.pipeline) {
         mod = candidate;
         break;
@@ -158,7 +162,7 @@ async function loadTransformers(): Promise<TransformersModule> {
     const source = await loadFromCacheOrNetwork(TRANSFORMERS_JS_URLS[0]);
     const blobUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
     try {
-      const candidate = (await runtimeImport(blobUrl)) as TransformersModule;
+      const candidate = (await importModule(blobUrl)) as TransformersModule;
       if (candidate?.pipeline) mod = candidate;
     } finally {
       URL.revokeObjectURL(blobUrl);
@@ -240,7 +244,7 @@ export async function clearWasmSttCache(): Promise<void> {
 }
 
 function mapWasmLoadError(e: unknown, model: string): Error {
-  const msg = e instanceof Error ? e.message : String(e);
+  const msg = e instanceof Error ? e.message : errorMessage(e);
   if (/unsupported model/i.test(msg)) {
     return new Error(
       `WASM Whisper failed to load “${model}” (${msg}). In Obsidian this CDN stack is unstable — use Settings → AI → Speech-to-text URL with a local whisper.cpp server instead.`,
@@ -265,7 +269,7 @@ async function buildPipeline(
   // Single attempt — multi-fallbacks only spammed the console and the user.
   onProgress?.(`Loading model ${model}…`);
   try {
-    return (await mod.pipeline("automatic-speech-recognition", model, {
+    const pipe = await mod.pipeline("automatic-speech-recognition", model, {
       quantized: true,
       device: "wasm",
       progress_callback: (p: { status?: string; file?: string; progress?: number }) => {
@@ -276,7 +280,8 @@ async function buildPipeline(
           onProgress("Ready");
         }
       },
-    })) as Transcriber;
+    });
+    return pipe;
   } catch (e) {
     throw mapWasmLoadError(e, model);
   }
@@ -288,7 +293,7 @@ export async function getWasmTranscriber(opts: {
 }): Promise<Transcriber> {
   if (testTranscriber) return testTranscriber;
   const model = opts.model || "Xenova/whisper-tiny";
-  if (transcriberPromise && activeModelId === model) return transcriberPromise;
+  if (transcriberPromise !== null && activeModelId === model) return transcriberPromise;
 
   activeModelId = model;
   transcriberPromise = (async () => {

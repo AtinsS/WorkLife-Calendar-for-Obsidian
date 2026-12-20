@@ -1,4 +1,5 @@
 import { requestUrl } from "obsidian";
+import { errorMessage } from "../utils/sanitize";
 
 /**
  * Fetch a web page and reduce it to readable main text.
@@ -37,7 +38,7 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, signal?: AbortSi
       return;
     }
     let settled = false;
-    const timer = setTimeout(() => {
+    const timer = window.setTimeout(() => {
       if (settled) return;
       settled = true;
       reject(timeoutError(ms));
@@ -45,7 +46,7 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, signal?: AbortSi
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      window.clearTimeout(timer);
       reject(new DOMException("Aborted", "AbortError"));
     };
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -53,16 +54,17 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, signal?: AbortSi
       (v) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        window.clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         resolve(v);
       },
-      (e) => {
+      (e: unknown) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        window.clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
-        reject(e);
+        if (e instanceof Error) reject(e);
+        else reject(new Error(errorMessage(e)));
       },
     );
   });
@@ -202,9 +204,66 @@ export function extractPageText(html: string, maxChars = 6000): string {
   return text;
 }
 
-/** Is this URL worth fetching as a readable page? */
+function isBlockedIpv4(host: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  if (a === 0 || a === 10 || a === 127) return true; // this-host, RFC1918, loopback
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+  if (a === 192 && b === 168) return true; // RFC1918
+  if (a >= 224) return true; // multicast / reserved / broadcast
+  return false;
+}
+
+function isBlockedIpv6(host: string): boolean {
+  const lower = host.toLowerCase();
+  if (lower === "::" || lower === "::1" || lower === "0:0:0:0:0:0:0:0" || lower === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  // IPv4-mapped IPv6 (::ffff:x.x.x.x or ::ffff:7f00:1)
+  if (lower.includes("ffff:")) return true;
+  // Link-local (fe80::/10), unique-local (fc00::/7), site-local (fec0::/10), multicast (ff00::/8)
+  const firstHextet = lower.split(":")[0];
+  if (/^fe[89ab]/.test(firstHextet)) return true;
+  if (/^f[cd]/.test(firstHextet)) return true;
+  if (firstHextet.startsWith("ff")) return true;
+  return false;
+}
+
+function isBlockedHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa") ||
+    host.endsWith(".lan")
+  ) {
+    return true;
+  }
+  if (isBlockedIpv4(host)) return true;
+  if (host.includes(":")) return isBlockedIpv6(host);
+  // Single-label intranet hostnames (e.g. http://router/, http://nas/)
+  if (!host.includes(".")) return true;
+  return false;
+}
+
+/** Is this URL worth fetching as a readable public web page? */
 export function isFetchablePageUrl(url: string): boolean {
   if (!url || !/^https?:\/\//i.test(url)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (parsed.port && parsed.port !== "80" && parsed.port !== "443") return false;
+  if (isBlockedHost(parsed.hostname)) return false;
   // Skip binaries and obvious non-HTML.
   if (/\.(pdf|zip|png|jpe?g|gif|webp|svg|mp[34]|docx?|xlsx?|pptx?)(\?|$)/i.test(url)) {
     return false;
