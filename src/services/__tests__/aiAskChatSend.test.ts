@@ -7,6 +7,7 @@
 import { get } from "svelte/store";
 import { streamAiChat, type AiToolCall } from "../aiProvider";
 import { executeChatTool } from "../aiChatTools";
+import { MAX_TOOL_ROUNDS } from "../chatAgent";
 import { AiAskChat } from "../AiAskChat";
 import { settings } from "../../ui/stores";
 import { tasks, projects } from "../../task-tracker/stores";
@@ -109,8 +110,8 @@ describe("AiAskChat.send — plain answers", () => {
     expect(saved[1]).toMatchObject({ role: "assistant", text: "Hello!" });
     expect(saved[1].tools).toBeUndefined();
     expect(streamMock).toHaveBeenCalledTimes(1);
-    // First round offers the tools…
-    expect(streamMock.mock.calls[0][3]?.tools?.map((t) => t.name)).toContain("create_task");
+    // Pure greeting sends ZERO tool schemas (saves ~10k tokens per casual turn).
+    expect(streamMock.mock.calls[0][3]?.tools).toBeUndefined();
     expect(chat.isRunning).toBe(false);
 
     // Chat must accept the next message (not stuck in running state).
@@ -168,7 +169,7 @@ describe("AiAskChat.send — tool loop", () => {
       })
       .mockResolvedValueOnce("Created the task for you.");
 
-    const { chat } = makeChat();
+    const { chat, root } = makeChat();
     chat.prefill("add a task to buy milk");
     await chat.send();
 
@@ -176,6 +177,7 @@ describe("AiAskChat.send — tool loop", () => {
     const all = get(tasks);
     expect(all).toHaveLength(1);
     expect(all[0].title).toBe("Milk from chat");
+    expect(root.querySelector(".ai-ask-open-tasks-btn")).not.toBeNull();
 
     const saved = (chat as unknown as {
       messages: Array<{ role: string; text: string; tools?: string[] }>;
@@ -220,10 +222,10 @@ describe("AiAskChat.send — tool loop", () => {
     await chat.send();
 
     // 5 tool batches + 1 final round without tools.
-    expect(streamMock).toHaveBeenCalledTimes(6);
-    const lastOpts = streamMock.mock.calls[5][3];
+    expect(streamMock).toHaveBeenCalledTimes(MAX_TOOL_ROUNDS + 1);
+    const lastOpts = streamMock.mock.calls[MAX_TOOL_ROUNDS][3];
     expect(lastOpts?.tools).toBeUndefined();
-    expect(toolExecMock).toHaveBeenCalledTimes(5);
+    expect(toolExecMock).toHaveBeenCalledTimes(MAX_TOOL_ROUNDS);
 
     const saved = (chat as unknown as { messages: Array<{ text: string; tools?: string[] }> }).messages;
     expect(saved[saved.length - 1].text).toBe("final answer");
@@ -237,12 +239,12 @@ describe("AiAskChat.send — tool loop", () => {
       return Promise.resolve("done without tools");
     });
     const { chat } = makeChat();
-    chat.prefill("hi");
+    chat.prefill("создай задачу");
     await chat.send();
     // 5 tool batches on tool-offering rounds; the 6th (no-tools) round must not
     // spawn another batch — its hallucinated call is dropped and the loop ends.
-    expect(streamMock).toHaveBeenCalledTimes(6);
-    expect(toolExecMock).toHaveBeenCalledTimes(5);
+    expect(streamMock).toHaveBeenCalledTimes(MAX_TOOL_ROUNDS + 1);
+    expect(toolExecMock).toHaveBeenCalledTimes(MAX_TOOL_ROUNDS);
     const saved = (chat as unknown as { messages: Array<{ text: string }> }).messages;
     expect(saved[saved.length - 1].text).toBe("done without tools");
     expect(chat.isRunning).toBe(false);
@@ -276,6 +278,289 @@ describe("AiAskChat.send — tool loop", () => {
     expect(root.querySelectorAll(".ai-typing-loader")).toHaveLength(0);
     expect(root.querySelector(".ai-ask-msg-body")?.textContent).toBeTruthy();
     expect(chat.isRunning).toBe(false);
+  });
+});
+
+describe("AiAskChat.send — live streaming", () => {
+  it("streams answer text, live grouped tool steps, and agent progress bar inside the bubble", async () => {
+    const { chat, root } = makeChat();
+    let sawLiveToolText = "";
+    let sawAgentPhraseDuringTool = "";
+    let sawAgentPhraseBetweenRounds = "";
+    let sawStreamedAnswer = "";
+    let sawProgressAfterDelta = true;
+    toolExecMock.mockImplementation(async () => {
+      if (!sawAgentPhraseDuringTool) {
+        sawAgentPhraseDuringTool = (
+          root.querySelector(".ai-answer-progress-text")?.textContent || ""
+        ).trim();
+      }
+      return { output: "ok" };
+    });
+    streamMock
+      .mockImplementationOnce((_c, _m, _o, opts) => {
+        opts?.onToolCalls?.([
+          toolCall("list_tasks", {}),
+          toolCall("list_tasks", {}),
+        ]);
+        return Promise.resolve("");
+      })
+      .mockImplementationOnce(async (_c, _m, _o, opts) => {
+        sawLiveToolText = (root.querySelector(".ai-ask-live-tools")?.textContent || "").trim();
+        sawAgentPhraseBetweenRounds = (
+          root.querySelector(".ai-answer-progress-text")?.textContent || ""
+        ).trim();
+        opts?.onDelta?.("Привет, ", "Привет, ");
+        await new Promise((r) => window.setTimeout(r, 30));
+        sawStreamedAnswer = (root.querySelector(".is-streaming-text")?.textContent || "").trim();
+        sawProgressAfterDelta = Boolean(root.querySelector(".ai-answer-progress"));
+        return "Привет, мир!";
+      });
+    chat.prefill("проверь задачи");
+    await chat.send();
+    expect(sawLiveToolText).toContain("list_tasks ×2");
+    expect(sawAgentPhraseDuringTool).toContain("задачами");
+    expect(sawAgentPhraseBetweenRounds).toMatch(/анализирует/i);
+    expect(sawStreamedAnswer).toBe("Привет,");
+    expect(sawProgressAfterDelta).toBe(false);
+    expect(root.textContent).toContain("Привет, мир!");
+  });
+
+  it("renders formatted Markdown live while streaming instead of showing raw md tokens", async () => {
+    let sawHeading = "";
+    let sawBold = "";
+    let sawRawTokens = false;
+    streamMock.mockImplementationOnce(async (_c, _m, _o, opts) => {
+      opts?.onDelta?.(
+        "## Итог\nВот **главн",
+        "## Итог\nВот **главн",
+      );
+      await new Promise((r) => window.setTimeout(r, 30));
+      const streamEl = root.querySelector(".is-streaming-text");
+      sawHeading = (streamEl?.querySelector("h2")?.textContent || "").trim();
+      sawBold = (streamEl?.querySelector("strong")?.textContent || "").trim();
+      const plain = streamEl?.textContent || "";
+      sawRawTokens = plain.includes("##") || plain.includes("**");
+      return "## Итог\nВот **главный** вывод.";
+    });
+    const { chat, root } = makeChat();
+    chat.prefill("сделай вывод");
+    await chat.send();
+    expect(sawHeading).toBe("Итог");
+    expect(sawBold).toBe("главн");
+    expect(sawRawTokens).toBe(false);
+  });
+
+  it("replaces legacy 48x48 loader with animated progress bar and human-readable tool status", async () => {
+    const { describeAgentToolStatus } = await import("../AiAskChat");
+    expect(describeAgentToolStatus("fetch_pages")).toMatch(/страниц/i);
+    expect(describeAgentToolStatus("replace_in_note")).toMatch(/заметк/i);
+    expect(describeAgentToolStatus("web_research")).toMatch(/источник/i);
+    expect(describeAgentToolStatus("unknown_custom_tool")).toContain("unknown_custom_tool");
+
+    // Specific targets from tool arguments + Plan -> Apply phrasing.
+    expect(describeAgentToolStatus("read_note", { path: "🎮 Игры/🌳 Terraria/📜 Призыватель.md" })).toContain(
+      "Призыватель",
+    );
+    expect(describeAgentToolStatus("search_content", { query: "Зенит" })).toContain("Зенит");
+    expect(
+      describeAgentToolStatus("fetch_pages", {
+        urls: ["https://terraria.wiki.gg/ru/wiki/Зенит", "https://terraria.wiki.gg/ru/wiki/Калейдоскоп"],
+      }),
+    ).toContain("terraria.wiki.gg");
+    expect(
+      describeAgentToolStatus("replace_in_note", { path: "📜 Призыватель.md" }, { planMode: true }),
+    ).toMatch(/Планирует правку.*Призыватель/);
+  });
+
+  it("shows the specific note being read and planned in the live progress phrase", async () => {
+    settings.update((s) => ({ ...s, aiPlanNoteEdits: true }));
+    const { chat, root } = makeChat();
+    const seenPhrases: string[] = [];
+    toolExecMock.mockImplementation(async (appArg, call, sig, opts) => {
+      const phrase = (root.querySelector(".ai-answer-progress-text")?.textContent || "").trim();
+      if (phrase) seenPhrases.push(phrase);
+      return (jest.requireActual("../aiChatTools").executeChatTool as typeof executeChatTool)(
+        appArg,
+        call,
+        sig,
+        opts,
+      );
+    });
+    streamMock
+      .mockImplementationOnce((_c, _m, _o, opts) => {
+        opts?.onToolCalls?.([
+          toolCall("read_note", { path: "Folder/Призыватель.md" }),
+          toolCall("replace_in_note", {
+            path: "Folder/Призыватель.md",
+            edits: [{ find: "A", replace: "B" }],
+          }),
+        ]);
+        return Promise.resolve("");
+      })
+      .mockResolvedValueOnce("Готово.");
+
+    chat.prefill("обнови заметку");
+    await chat.send();
+
+    expect(seenPhrases.some((p) => p.includes("Читает заметку «Призыватель»"))).toBe(true);
+    expect(seenPhrases).toContain("Планирует правку «Призыватель»…");
+  });
+
+  it("renders model step plan as expandable step chips in ai-ask-thinking-answer and in the saved reply", async () => {
+    const { chat, root } = makeChat();
+    toolExecMock.mockResolvedValue({ output: "Прочитано 2 заметки" });
+
+    let sawLiveChips = 0;
+    let sawExpandedDetail = "";
+    let sawAttachedToolInDetail = "";
+
+    streamMock
+      .mockImplementationOnce((_c, _m, _o, opts) => {
+        opts?.onToolCalls?.([
+          {
+            id: "p1",
+            name: "update_plan",
+            args: {
+              steps: [
+                { id: "s1", title: "Прочитать заметки", status: "in_progress", detail: "Призыватель и Маг" },
+                { id: "s2", title: "Прицепить ссылки", status: "pending", detail: "Обновить таблицы через replace_in_note" },
+              ],
+            },
+          },
+          { id: "t1", name: "read_note", args: { path: "Призыватель.md" } },
+        ]);
+        return Promise.resolve("");
+      })
+      .mockImplementationOnce(async (_c, _m, _o, opts) => {
+        const chips = root.querySelectorAll(".ai-ask-live-plan .ai-ask-step-chip");
+        sawLiveChips = chips.length;
+        // Click the second step chip to expand and inspect it while streaming.
+        const secondChip = chips[1] as HTMLButtonElement | undefined;
+        secondChip?.click();
+        sawExpandedDetail = (
+          root.querySelector(".ai-ask-step-detail .ai-ask-step-detail-text")?.textContent || ""
+        ).trim();
+
+        // Click the first step chip to verify executed tools attached to step 1.
+        const freshFirstChip = root.querySelectorAll(".ai-ask-live-plan .ai-ask-step-chip")[0] as HTMLButtonElement | undefined;
+        freshFirstChip?.click();
+        sawAttachedToolInDetail = (
+          root.querySelector(".ai-ask-step-tools-list")?.textContent || ""
+        ).trim();
+
+        // Mark plan done before returning final answer.
+        opts?.onToolCalls?.([
+          {
+            id: "p2",
+            name: "update_plan",
+            args: {
+              steps: [
+                { id: "s1", title: "Прочитать заметки", status: "done", detail: "Призыватель и Маг" },
+                { id: "s2", title: "Прицепить ссылки", status: "done", detail: "Обновить таблицы через replace_in_note" },
+              ],
+            },
+          },
+        ]);
+        return Promise.resolve("");
+      })
+      .mockResolvedValueOnce("Готово, ссылки прицеплены.");
+
+    chat.prefill("сделай гайд со ссылками");
+    await chat.send();
+
+    expect(sawLiveChips).toBe(2);
+    expect(sawExpandedDetail).toContain("replace_in_note");
+    expect(sawAttachedToolInDetail).toContain("read_note");
+
+    // Completed message also displays the expandable step plan chips.
+    const savedPlan = root.querySelector(".ai-ask-msg-plan");
+    expect(savedPlan).toBeTruthy();
+    const savedChips = savedPlan?.querySelectorAll(".ai-ask-step-chip");
+    expect(savedChips?.length).toBe(2);
+    (savedChips?.[1] as HTMLButtonElement | undefined)?.click();
+    expect(
+      (root.querySelector(".ai-ask-msg-plan .ai-ask-step-detail-text")?.textContent || "").trim(),
+    ).toContain("replace_in_note");
+  });
+
+  it("clears bottom status bar when streaming answer and after turn finishes", async () => {
+    const { chat, root } = makeChat();
+    let statusDuringStreaming = "";
+    streamMock.mockImplementationOnce(async (_c, _m, _o, opts) => {
+      opts?.onDelta?.("Готово", "Готово");
+      await new Promise((r) => window.setTimeout(r, 25));
+      statusDuringStreaming =
+        (root.querySelector(".ai-sch-status-text")?.textContent || "").trim();
+      return "Готово!";
+    });
+    chat.prefill("привет");
+    await chat.send();
+    expect(statusDuringStreaming).toBe("");
+    expect(root.querySelector(".ai-ask-status.busy")).toBeNull();
+    expect((root.querySelector(".ai-sch-status-text")?.textContent || "").trim()).toBe("");
+  });
+
+  it("collapses tool activity list by default and expands clean grouped summary on click", async () => {
+    const { chat, root } = makeChat();
+    toolExecMock
+      .mockResolvedValueOnce({ output: "### Terraria/Воин.md\nbody" })
+      .mockResolvedValueOnce({ output: "Fetched 4/4 pages in parallel:\n\n..." });
+    streamMock
+      .mockImplementationOnce((_c, _m, _o, opts) => {
+        opts?.onToolCalls?.([
+          toolCall("read_note", { path: "Terraria/Воин.md" }),
+          toolCall("fetch_pages", { urls: ["https://a.test", "https://b.test"] }),
+        ]);
+        return Promise.resolve("");
+      })
+      .mockResolvedValueOnce("Готово.");
+    chat.prefill("проверь заметки");
+    await chat.send();
+
+    const toggle = root.querySelector(".ai-ask-msg-tools-toggle") as HTMLButtonElement | null;
+    const body = root.querySelector(".ai-ask-msg-tools-body") as HTMLElement | null;
+    expect(toggle).toBeTruthy();
+    expect(body).toBeTruthy();
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(body?.hidden).toBe(true);
+    expect(body?.hasClass("is-collapsed")).toBe(true);
+
+    toggle?.click();
+    expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(body?.hidden).toBe(false);
+    expect(body?.hasClass("is-collapsed")).toBe(false);
+    expect(body?.textContent).toContain("Воин");
+
+    // Clicking again collapses it back.
+    toggle?.click();
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(body?.hidden).toBe(true);
+  });
+
+  it("groups and deduplicates noisy toolResults in buildToolActivitySummary", async () => {
+    const { buildToolActivitySummary } = await import("../AiAskChat");
+    const tools = [
+      "read_note",
+      "read_note",
+      "fetch_pages",
+      "fetch_pages",
+      "web_research",
+      "edit_note",
+    ];
+    const results = [
+      "### 📚 Моя библиотека/🎮 Игры/🌳 Terraria/⚔️ Воин.md (lines 1–150 of 150, 5897 chars total)",
+      "### 📚 Моя библиотека/🎮 Игры/🌳 Terraria/⚔️ Воин.md (lines 30–150 of 150, 5897 chars total)",
+      "Fetched 4/4 pages in parallel:",
+      "Fetched 8/8 pages in parallel:",
+      "Не могу достоверно выполнить проверку: предоставленные источники не содержат ответов...",
+      "Edited note: 📚 Моя библиотека/🎮 Игры/🌳 Terraria/⚔️ Воин.md (mode=replace) (+93 / -77 lines).",
+    ];
+    const summary = buildToolActivitySummary(tools, results);
+    expect(summary.length).toBeLessThanOrEqual(4);
+    expect(summary.find((s) => s.icon === "📄")?.text).toContain("Воин");
+    expect(summary.find((s) => s.icon === "🌐")?.text).toMatch(/12/);
+    expect(summary.find((s) => s.icon === "✎")?.text).toContain("+93 / -77");
   });
 });
 
@@ -332,12 +617,27 @@ describe("AiAskChat.send — token usage", () => {
     await chat.send();
     expect(root.querySelector(".ai-ask-tokens-text")?.textContent).toContain("100");
 
-    // New chat drops the history and the total with it.
-    const newChatBtn = root.querySelector('.ai-ask-icon-btn[title="New chat"], .ai-ask-icon-btn[title="Новый чат"]') as HTMLButtonElement;
-    expect(newChatBtn).toBeTruthy();
-    newChatBtn.click();
-    expect(root.querySelector(".ai-ask-tokens-text")?.textContent).toContain("—");
-    expect(chat.isRunning).toBe(false);
+    // Header now has the ℹ briefing button instead of ＋; new chat lives in the ⋯ menu.
+    const infoBtn = root.querySelector(".ai-ask-info-btn") as HTMLButtonElement | null;
+    expect(infoBtn).not.toBeNull();
+    expect(infoBtn?.textContent).toBe("ℹ");
+    expect(root.querySelector('.ai-ask-icon-btn[title="New chat"], .ai-ask-icon-btn[title="Новый чат"]')).toBeNull();
+
+    // Open ℹ modal and confirm there is no footer New Chat / OK button.
+    infoBtn?.click();
+    expect(document.querySelector(".ai-info-modal")).not.toBeNull();
+    expect(document.querySelector(".ai-info-new-chat")).toBeNull();
+  });
+
+  it("opens the ChatInfoModal briefing from the header ℹ button", () => {
+    const { root } = makeChat();
+    const infoBtn = root.querySelector(".ai-ask-info-btn") as HTMLButtonElement | null;
+    expect(infoBtn).not.toBeNull();
+    infoBtn?.click();
+    const modalEl = document.querySelector(".ai-info-modal");
+    expect(modalEl).not.toBeNull();
+    expect(modalEl?.querySelectorAll(".ai-info-item")).toHaveLength(7);
+    expect(modalEl?.querySelectorAll("button")).toHaveLength(0);
   });
 
   it("shows the idle placeholder before any usage is known", async () => {
@@ -380,7 +680,7 @@ describe("AiAskChat.send — failure paths", () => {
       .mockRejectedValueOnce(new Error("OLLAMA HTTP 400: tool support missing"))
       .mockResolvedValueOnce("plain answer");
     const { chat } = makeChat();
-    chat.prefill("hi");
+    chat.prefill("покажи задачи");
     await chat.send();
 
     expect(streamMock).toHaveBeenCalledTimes(2);
@@ -463,6 +763,103 @@ describe("AiAskChat.send — failure paths", () => {
   });
 });
 
+describe("AiAskChat transparent note edits & Plan -> Apply", () => {
+  beforeEach(() => {
+    settings.update((s) => ({ ...s, aiPlanNoteEdits: false }));
+  });
+
+  it("renders clickable note-edit chip with diff badge and per-message undo button", async () => {
+    const { chat, root } = makeChat();
+    const undoFn = jest.fn().mockResolvedValue(undefined);
+    toolExecMock.mockResolvedValueOnce({
+      output: "Updated Guide.md: applied 2/2 replacements. (+3 / -1 lines).",
+      undo: undoFn,
+      noteEdit: {
+        path: "Folder/Guide.md",
+        action: "edited",
+        added: 3,
+        removed: 1,
+        warnings: [],
+        undo: undoFn,
+      },
+    });
+    streamMock
+      .mockImplementationOnce((_c, _m, _o, opts) => {
+        opts?.onToolCalls?.([toolCall("replace_in_note", { path: "Guide.md", edits: [] })]);
+        return Promise.resolve("");
+      })
+      .mockResolvedValueOnce("Ссылки добавлены.");
+
+    chat.prefill("прицепи ссылки");
+    await chat.send();
+
+    const chip = root.querySelector(".ai-ask-note-edit-chip");
+    expect(chip?.textContent).toContain("Guide");
+    expect(chip?.textContent).toContain("+3 −1");
+
+    const undoBtn = root.querySelector(".ai-ask-msg-edit-undo") as HTMLButtonElement | null;
+    expect(undoBtn).toBeTruthy();
+    undoBtn?.click();
+    await new Promise((r) => window.setTimeout(r, 10));
+    expect(undoFn).toHaveBeenCalledTimes(1);
+    expect(root.querySelector(".ai-ask-msg-edits.is-undone")).toBeTruthy();
+  });
+
+  it("shows Plan -> Apply card without touching vault when plan mode is enabled, then applies on click", async () => {
+    const store: Record<string, string> = { "Guide.md": "# Guide\nOld line\n" };
+    const fileStub = { path: "Guide.md", basename: "Guide", extension: "md", stat: { mtime: 1 } };
+    const app = {
+      workspace: { getActiveViewOfType: () => null, getLeaf: () => ({ openFile: jest.fn() }) },
+      vault: {
+        getMarkdownFiles: () => [fileStub],
+        cachedRead: () => Promise.resolve(store["Guide.md"]),
+        read: () => Promise.resolve(store["Guide.md"]),
+        getAbstractFileByPath: (p: string) => (store[p] !== undefined ? fileStub : null),
+        modify: (_f: unknown, next: string) => {
+          store["Guide.md"] = next;
+          return Promise.resolve();
+        },
+      },
+    } as never;
+    settings.update((s) => ({ ...s, aiPlanNoteEdits: true }));
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const chat = new AiAskChat(app, root, [], "ctx") as unknown as SendableChat;
+    chat.mount();
+
+    toolExecMock.mockImplementation((appArg, call, sig, opts) =>
+      (jest.requireActual("../aiChatTools").executeChatTool as typeof executeChatTool)(appArg, call, sig, opts),
+    );
+    streamMock
+      .mockImplementationOnce((_c, _m, _o, opts) => {
+        opts?.onToolCalls?.([
+          toolCall("replace_in_note", {
+            path: "Guide.md",
+            edits: [{ find: "Old line", replace: "[Новая строка](https://terraria.wiki.gg/ru/wiki/Зенит)" }],
+          }),
+        ]);
+        return Promise.resolve("");
+      })
+      .mockResolvedValueOnce("Подготовил план правок для Guide.md.");
+
+    chat.prefill("добавь ссылку в Guide");
+    await chat.send();
+
+    expect(store["Guide.md"]).toBe("# Guide\nOld line\n");
+    const planCard = root.querySelector(".ai-ask-plan-card");
+    expect(planCard?.textContent).toContain("Guide");
+    const applyBtn = root.querySelector(".ai-ask-plan-apply") as HTMLButtonElement | null;
+    expect(applyBtn).toBeTruthy();
+
+    applyBtn?.click();
+    await new Promise((r) => window.setTimeout(r, 20));
+
+    expect(store["Guide.md"]).toContain("[Новая строка](https://terraria.wiki.gg/ru/wiki/Зенит)");
+    expect(root.querySelector(".ai-ask-plan-card")).toBeNull();
+    expect(root.querySelector(".ai-ask-note-edit-chip")?.textContent).toContain("Guide");
+  });
+});
+
 describe("AiAskChat edit / regenerate", () => {
   interface EditableChat extends SendableChat {
     editUserMessage(index: number): void;
@@ -508,5 +905,119 @@ describe("AiAskChat edit / regenerate", () => {
     expect(saved[0]).toMatchObject({ role: "user", text: "question" });
     expect(saved[1]).toMatchObject({ role: "assistant", text: "draft two" });
     expect(chat.isRunning).toBe(false);
+  });
+it("enables Analyst Mode toggle and shows save-report / make-tasks actions after analytical replies", async () => {
+    const realExecute = jest.requireActual("../aiChatTools").executeChatTool as typeof executeChatTool;
+    toolExecMock.mockImplementation((app, call) => realExecute(app, call));
+
+    settings.update((s) => ({ ...s, aiChatAnalystMode: true, aiWebSearchEnabled: true }));
+    const { chat, root } = makeChat();
+
+    const analystBtn = root.querySelector(".ai-ask-analyst-btn") as HTMLButtonElement | null;
+    expect(analystBtn).not.toBeNull();
+    expect(analystBtn?.getAttribute("aria-pressed")).toBe("true");
+
+    streamMock
+      .mockImplementationOnce((_c, _m, _msgs, opts) => {
+        opts?.onToolCalls?.([
+          toolCall("analyze_data", {
+            data: [
+              { name: "A", price: 100 },
+              { name: "B", price: 200 },
+            ],
+            action: "summarize",
+          }),
+        ]);
+        return Promise.resolve("");
+      })
+      .mockResolvedValueOnce(
+        "## Краткий вывод\nПроанализировано 2 позиции: медиана цены 150, разброс от 100 до 200. Рекомендую вариант A.",
+      );
+
+    chat.prefill("проанализируй цены");
+    await chat.send();
+
+    expect(root.querySelector(".ai-ask-report-actions")).not.toBeNull();
+    const actionButtons = root.querySelectorAll(".ai-ask-report-action-btn");
+    expect(actionButtons.length).toBe(2);
+  });
+it("shows what each plan step is doing live and what was done + executed tools on saved messages", async () => {
+    const realExecute = jest.requireActual("../aiChatTools").executeChatTool as typeof executeChatTool;
+    toolExecMock.mockImplementation((app, call) => realExecute(app, call));
+
+    settings.update((s) => ({ ...s, aiChatToolsEnabled: true }));
+    const { chat, root } = makeChat();
+
+    let sawDoingLive = "";
+    let sawDoneLive = "";
+    streamMock
+      .mockImplementationOnce((_c, _m, _msgs, opts) => {
+        opts?.onToolCalls?.([
+          {
+            id: "p1",
+            name: "update_plan",
+            args: {
+              steps: [
+                { id: "s1", title: "Загрузить данные", status: "done", action: "Читает JSON", result: "Прочитано 2 позиции" },
+                { id: "s2", title: "Сравнить варианты", status: "in_progress", action: "Строит таблицу цен" },
+              ],
+            },
+          },
+          {
+            id: "t1",
+            name: "analyze_data",
+            args: {
+              data: [
+                { name: "A", price: 100 },
+                { name: "B", price: 200 },
+              ],
+              action: "compare",
+            },
+          },
+        ]);
+        return Promise.resolve("");
+      })
+      .mockImplementationOnce((_c, _m, _o, opts) => {
+        const doingRow = root.querySelector('.ai-ask-live-plan [data-step-row="doing"]');
+        sawDoingLive = (doingRow?.textContent || "").trim();
+
+        const firstChip = root.querySelectorAll(".ai-ask-live-plan .ai-ask-step-chip")[0] as HTMLButtonElement | undefined;
+        firstChip?.click();
+        const doneRow = root.querySelector('.ai-ask-live-plan [data-step-row="done"]');
+        sawDoneLive = (doneRow?.textContent || "").trim();
+
+        opts?.onToolCalls?.([
+          {
+            id: "p2",
+            name: "update_plan",
+            args: {
+              steps: [
+                { id: "s1", title: "Загрузить данные", status: "done" },
+                { id: "s2", title: "Сравнить варианты", status: "done", result: "Таблица готова (2 позиции)" },
+              ],
+            },
+          },
+        ]);
+        return Promise.resolve("");
+      })
+      .mockResolvedValueOnce("Готово!");
+
+    chat.prefill("сравни варианты");
+    await chat.send();
+
+    expect(sawDoingLive).toContain("Что делает");
+    expect(sawDoingLive).toContain("Строит таблицу цен");
+    expect(sawDoneLive).toContain("Что сделано");
+    expect(sawDoneLive).toContain("Прочитано 2 позиции");
+
+    // Completed message preserves both result ("Что сделано") and executed tools list!
+    const savedPlan = root.querySelector(".ai-ask-msg-plan");
+    expect(savedPlan).not.toBeNull();
+    const savedChips = savedPlan?.querySelectorAll(".ai-ask-step-chip");
+    expect(savedChips?.length).toBe(2);
+
+    (savedChips?.[1] as HTMLButtonElement | undefined)?.click();
+    expect(root.querySelector('.ai-ask-msg-plan [data-step-row="done"]')?.textContent).toContain("Таблица готова (2 позиции)");
+    expect(root.querySelector(".ai-ask-msg-plan .ai-ask-step-tools-list")?.textContent).toContain("analyze_data");
   });
 });

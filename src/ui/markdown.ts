@@ -5,6 +5,8 @@
 import { type App, normalizePath, TFile } from "obsidian";
 import { bindExternalLinks, openExternalUrl } from "./openExternalUrl";
 
+const boundLinkRoots = new WeakSet<HTMLElement>();
+
 /** Parse inline markdown (bold/italic/code/link/strike) into a container. */
 export function renderInline(host: HTMLElement, text: string): void {
   const re =
@@ -81,8 +83,11 @@ export function renderInline(host: HTMLElement, text: string): void {
 export function renderMarkdown(el: HTMLElement, md: string): void {
   el.empty();
   if (!md.trim()) return;
-  // Any leftover raw <a> or delegated clicks also go to Web Viewer.
-  bindExternalLinks(window.app, el);
+  // Any leftover raw <a> or delegated clicks also go to Web Viewer (bind once per container).
+  if (!boundLinkRoots.has(el)) {
+    boundLinkRoots.add(el);
+    bindExternalLinks(window.app, el);
+  }
 
   const lines = md.split(/\r?\n/);
   let listEl: HTMLElement | null = null;
@@ -227,6 +232,155 @@ export function renderMarkdown(el: HTMLElement, md: string): void {
     const p = el.createEl("p", { cls: "ai-sch-out-p" });
     renderInline(p, line.trim());
     i++;
+  }
+}
+
+/** Count non-overlapping occurrences of `needle` on a line outside closed inline code spans. */
+function countOutsideInlineCode(line: string, needle: string): { count: number; lastIdx: number } {
+  let count = 0;
+  let lastIdx = -1;
+  let i = 0;
+  let inCode = false;
+  while (i < line.length) {
+    if (line[i] === "`") {
+      inCode = !inCode;
+      i++;
+      continue;
+    }
+    if (!inCode && line.startsWith(needle, i)) {
+      count++;
+      lastIdx = i;
+      i += needle.length;
+      continue;
+    }
+    i++;
+  }
+  return { count, lastIdx };
+}
+
+/** Remove a trailing unclosed inline delimiter that has no visible content yet (e.g. `text **`). */
+function stripDanglingTrailingDelimiter(line: string): string {
+  let out = line;
+  // Dangling bare fence/ticks on an otherwise empty trailing line (` `, ``, ```).
+  if (/^\s*`{1,3}\s*$/.test(out)) return "";
+  // Bare unfinished heading, list, or quote marker on the trailing line.
+  if (/^\s*#{1,6}\s*$/.test(out)) return "";
+  if (/^\s*(?:[-*+]|\d+\.)\s*$/.test(out)) return "";
+  if (/^\s*>\s*$/.test(out)) return "";
+  // Trailing `**`, `__`, or `~~` with nothing after them yet.
+  out = out.replace(/(^|[^\\])(\*\*|__|~~)\s*$/, "$1").trimEnd();
+  // Bare unfinished markdown link `[label](http...` without closing `)` yet → keep only `label`.
+  out = out.replace(/\[([^\]]+)\]\([^)]*$/, "$1");
+  return out;
+}
+
+/**
+ * Normalize an in-progress streamed Markdown buffer so raw syntax tokens
+ * (`**`, `` ` ``, `[text](https://...`, bare `##` / `-`) never flash as literal text
+ * while the model is still emitting the rest of the token.
+ */
+export function stabilizeStreamingMarkdown(md: string): string {
+  if (!md) return "";
+  const lines = md.split(/\r?\n/);
+
+  // Detect an unclosed fenced code block (``` ... without a closing ``` yet).
+  let inFence = false;
+  let openFenceIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*```/.test(lines[i])) {
+      inFence = !inFence;
+      openFenceIdx = inFence ? i : -1;
+    }
+  }
+  if (inFence && openFenceIdx >= 0) {
+    const prefix = lines.slice(0, openFenceIdx);
+    const tail = lines.slice(openFenceIdx);
+    // Stabilize the text before the code fence, leave code body verbatim.
+    if (prefix.length === 0) return tail.join("\n");
+    const stabilizedPrefix = stabilizeStreamingMarkdown(prefix.join("\n"));
+    return stabilizedPrefix ? `${stabilizedPrefix}\n${tail.join("\n")}` : tail.join("\n");
+  }
+
+  const lastIdx = lines.length - 1;
+  let lastLine = lines[lastIdx];
+
+  // 1. Strip incomplete trailing markers that would flash raw syntax.
+  lastLine = stripDanglingTrailingDelimiter(lastLine);
+
+  // 2. If lastLine is now empty and there was a previous line (and original last line wasn't blank),
+  // keep the preceding text clean without an orphan blank placeholder.
+  if (!lastLine.trim() && lastIdx > 0 && lines[lastIdx].trim().length > 0) {
+    lines[lastIdx] = "";
+    return lines.slice(0, lastIdx).join("\n");
+  }
+
+  if (lastLine.trim()) {
+    // 3. Auto-close an unclosed inline code span `` `code `` on the last line.
+    const tickCount = (lastLine.match(/(?<!\\)`/g) ?? []).length;
+    if (tickCount % 2 === 1) {
+      const lastTick = lastLine.lastIndexOf("`");
+      if (lastTick >= 0 && lastLine.slice(lastTick + 1).trim().length > 0) {
+        lastLine = `${lastLine}\``;
+      } else if (lastTick >= 0 && lastTick === lastLine.length - 1) {
+        // Bare trailing single backtick — hide until content follows.
+        lastLine = lastLine.slice(0, lastTick).trimEnd();
+      }
+    }
+
+    // 4. Auto-close unclosed `**bold**` and `~~strike~~` outside inline code spans.
+    const boldInfo = countOutsideInlineCode(lastLine, "**");
+    if (boldInfo.count % 2 === 1 && boldInfo.lastIdx >= 0) {
+      let boldTail = lastLine.slice(boldInfo.lastIdx + 2);
+      // Strip a half-typed closing `**` (e.g. `**слово*` arrives one `*` before the second).
+      if (/(?<!\*)\*$/.test(boldTail)) {
+        lastLine = lastLine.slice(0, -1);
+        boldTail = boldTail.slice(0, -1);
+      }
+      if (boldTail.trim().length > 0) {
+        lastLine = `${lastLine}**`;
+      }
+    }
+    const strikeInfo = countOutsideInlineCode(lastLine, "~~");
+    if (strikeInfo.count % 2 === 1 && strikeInfo.lastIdx >= 0) {
+      if (lastLine.slice(strikeInfo.lastIdx + 2).trim().length > 0) {
+        lastLine = `${lastLine}~~`;
+      }
+    }
+
+    // 5. Auto-close unclosed single `*italic*` (not a bullet item `* `, not `**`) on the last line.
+    if (!/^\s*[-*+]\s+/.test(lastLine)) {
+      const singleStarInfo = countOutsideInlineCode(lastLine.replace(/\*\*/g, ""), "*");
+      if (singleStarInfo.count % 2 === 1) {
+        const m = /(?:^|[\s([{"«])\*(?!\s)([^*]+)$/.exec(lastLine);
+        if (m && m[1].trim().length > 0) {
+          lastLine = `${lastLine}*`;
+        }
+      }
+    }
+
+    // 6. Auto-close bounded unclosed `_italic_` (never matches snake_case like `create_task`).
+    const mUnder = /(?:^|[\s([{"«])_(?!\s)([^_]+)$/.exec(lastLine);
+    if (mUnder && mUnder[1].trim().length > 0) {
+      lastLine = `${lastLine}_`;
+    }
+  }
+
+  lines[lastIdx] = lastLine;
+  return lines.join("\n");
+}
+
+/**
+ * Render live-streaming Markdown into `el` with a blinking inline caret at the
+ * current typing tip, so the user never sees raw Markdown tokens while streaming.
+ */
+export function renderStreamingMarkdown(el: HTMLElement, md: string): void {
+  renderMarkdown(el, stabilizeStreamingMarkdown(md));
+  const caret = el.createSpan({ cls: "ai-stream-caret", attr: { "aria-hidden": "true" } });
+  const candidates = el.querySelectorAll("p, li, h1, h2, h3, h4, h5, h6, .ai-sch-out-task-label");
+  const lastLeaf = candidates.length > 0 ? candidates[candidates.length - 1] : null;
+  const lastBlock = el.lastElementChild;
+  if (lastLeaf && lastBlock && (lastLeaf === lastBlock || lastBlock.contains(lastLeaf))) {
+    lastLeaf.appendChild(caret);
   }
 }
 

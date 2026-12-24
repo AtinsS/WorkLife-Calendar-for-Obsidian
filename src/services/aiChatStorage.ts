@@ -3,15 +3,59 @@ import { TFile as TFileClass } from "obsidian";
 import { loadModuleData, saveModuleData } from "../io/vaultStorage";
 import type { AiTokenUsage } from "./aiProvider";
 
+export interface ChatToolTraceMsg {
+  id?: string;
+  name: string;
+  args: Record<string, unknown>;
+  output: string;
+}
+
+export interface ChatNoteEditMeta {
+  path: string;
+  action: "created" | "edited" | "appended";
+  added: number;
+  removed: number;
+  warnings?: string[];
+  undone?: boolean;
+}
+
+export interface ChatPlanStepToolMeta {
+  name: string;
+  target?: string;
+  summary?: string;
+}
+
+export interface ChatPlanStepMeta {
+  id: string;
+  title: string;
+  status: "pending" | "in_progress" | "done" | "skipped";
+  /** What this step is doing / will do. */
+  action?: string;
+  /** Concrete factual outcome once completed. */
+  result?: string;
+  /** Legacy detail field kept for older stored chats. */
+  detail?: string;
+  /** Tool calls executed while this step was active (persisted so completed chats keep full step trace). */
+  tools?: ChatPlanStepToolMeta[];
+}
+
 export interface ChatMsg {
   role: "user" | "assistant";
   text: string;
   /** Reasoning trace kept with the answer (when thinking was on). */
   thinking?: string;
+  /** Raw reasoning_content preserved for OpenAI-compatible reasoning models. */
+  reasoning_content?: string;
   /** Chat tools executed while composing this answer (function-calling). */
   tools?: string[];
   /** One short result line per executed tool (same order as `tools`). */
   toolResults?: string[];
+  /** Tool calls + outputs from this turn so follow-up messages retain context. */
+  toolTrace?: ChatToolTraceMsg[];
+  /** Model-authored step plan shown as expandable step chips. */
+  planSteps?: ChatPlanStepMeta[];
+  /** Structured summary of note writes performed in this answer (for clickable chips & diff stats). */
+  noteEdits?: ChatNoteEditMeta[];
   /** Tokens spent on this answer (as reported by the backend). */
   usage?: AiTokenUsage;
 }
@@ -116,6 +160,127 @@ function asStringArray(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 }
 
+function asToolTrace(v: unknown): ChatToolTraceMsg[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: ChatToolTraceMsg[] = [];
+  for (const item of v) {
+    if (!item || typeof item !== "object") continue;
+    const t = item as { id?: unknown; name?: unknown; args?: unknown; output?: unknown };
+    if (typeof t.name !== "string" || !t.name.trim()) continue;
+    const args =
+      t.args && typeof t.args === "object" && !Array.isArray(t.args)
+        ? (t.args as Record<string, unknown>)
+        : {};
+    out.push({
+      ...(typeof t.id === "string" && t.id.trim() ? { id: t.id.trim() } : {}),
+      name: t.name.trim(),
+      args,
+      output: typeof t.output === "string" ? t.output.slice(0, 2500) : "",
+    });
+    if (out.length >= 20) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function asNoteEdits(v: unknown): ChatNoteEditMeta[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: ChatNoteEditMeta[] = [];
+  for (const item of v) {
+    if (!item || typeof item !== "object") continue;
+    const e = item as {
+      path?: unknown;
+      action?: unknown;
+      added?: unknown;
+      removed?: unknown;
+      warnings?: unknown;
+      undone?: unknown;
+    };
+    if (typeof e.path !== "string" || !e.path.trim()) continue;
+    const action =
+      e.action === "created" || e.action === "appended" ? e.action : "edited";
+    const warnings = Array.isArray(e.warnings)
+      ? e.warnings.filter((w): w is string => typeof w === "string" && !!w.trim()).slice(0, 6)
+      : [];
+    out.push({
+      path: e.path.trim(),
+      action,
+      added: typeof e.added === "number" && Number.isFinite(e.added) ? Math.max(0, e.added) : 0,
+      removed:
+        typeof e.removed === "number" && Number.isFinite(e.removed) ? Math.max(0, e.removed) : 0,
+      ...(warnings.length > 0 ? { warnings } : {}),
+      ...(e.undone === true ? { undone: true } : {}),
+    });
+    if (out.length >= 20) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function asPlanSteps(v: unknown): ChatPlanStepMeta[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: ChatPlanStepMeta[] = [];
+  for (let i = 0; i < v.length && out.length < 8; i++) {
+    const item = v[i];
+    if (!item || typeof item !== "object") continue;
+    const s = item as {
+      id?: unknown;
+      title?: unknown;
+      status?: unknown;
+      action?: unknown;
+      result?: unknown;
+      detail?: unknown;
+      tools?: unknown;
+    };
+    const title = typeof s.title === "string" ? s.title.replace(/\s+/g, " ").trim().slice(0, 80) : "";
+    if (!title) continue;
+    const rawStatus = typeof s.status === "string" ? s.status.trim().toLowerCase() : "";
+    const status: ChatPlanStepMeta["status"] =
+      rawStatus === "in_progress" || rawStatus === "done" || rawStatus === "skipped"
+        ? rawStatus
+        : "pending";
+    const id = typeof s.id === "string" && s.id.trim() ? s.id.trim().slice(0, 24) : `s${out.length + 1}`;
+    const detail =
+      typeof s.detail === "string" && s.detail.trim()
+        ? s.detail.replace(/\s+/g, " ").trim().slice(0, 240)
+        : undefined;
+    const action =
+      typeof s.action === "string" && s.action.trim()
+        ? s.action.replace(/\s+/g, " ").trim().slice(0, 240)
+        : undefined;
+    const result =
+      typeof s.result === "string" && s.result.trim()
+        ? s.result.replace(/\s+/g, " ").trim().slice(0, 260)
+        : undefined;
+    const tools: ChatPlanStepToolMeta[] = [];
+    if (Array.isArray(s.tools)) {
+      for (const t of s.tools) {
+        if (!t || typeof t !== "object") continue;
+        const tr = t as { name?: unknown; target?: unknown; summary?: unknown };
+        if (typeof tr.name !== "string" || !tr.name.trim()) continue;
+        tools.push({
+          name: tr.name.trim().slice(0, 48),
+          ...(typeof tr.target === "string" && tr.target.trim()
+            ? { target: tr.target.trim().slice(0, 80) }
+            : {}),
+          ...(typeof tr.summary === "string" && tr.summary.trim()
+            ? { summary: tr.summary.trim().slice(0, 120) }
+            : {}),
+        });
+        if (tools.length >= 8) break;
+      }
+    }
+    out.push({
+      id,
+      title,
+      status,
+      ...(action ? { action } : {}),
+      ...(result ? { result } : {}),
+      ...(detail && detail !== action ? { detail } : {}),
+      ...(tools.length > 0 ? { tools } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 function asMessages(v: unknown): ChatMsg[] {
   if (!Array.isArray(v)) return [];
   const out: ChatMsg[] = [];
@@ -125,8 +290,12 @@ function asMessages(v: unknown): ChatMsg[] {
       role?: unknown;
       text?: unknown;
       thinking?: unknown;
+      reasoning_content?: unknown;
       tools?: unknown;
       toolResults?: unknown;
+      toolTrace?: unknown;
+      planSteps?: unknown;
+      noteEdits?: unknown;
       usage?: unknown;
     };
     if (m.role !== "user" && m.role !== "assistant") continue;
@@ -137,12 +306,23 @@ function asMessages(v: unknown): ChatMsg[] {
     const toolResults = Array.isArray(m.toolResults)
       ? m.toolResults.filter((x): x is string => typeof x === "string" && !!x.trim())
       : [];
+    const toolTrace = asToolTrace(m.toolTrace);
+    const planSteps = asPlanSteps(m.planSteps);
+    const noteEdits = asNoteEdits(m.noteEdits);
+    const reasoningContent =
+      typeof m.reasoning_content === "string" && m.reasoning_content.trim()
+        ? m.reasoning_content
+        : undefined;
     out.push({
       role: m.role,
       text: m.text,
       thinking: typeof m.thinking === "string" && m.thinking.trim() ? m.thinking : undefined,
+      ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
       tools: tools.length > 0 ? tools : undefined,
       toolResults: toolResults.length > 0 ? toolResults : undefined,
+      ...(toolTrace ? { toolTrace } : {}),
+      ...(planSteps ? { planSteps } : {}),
+      ...(noteEdits ? { noteEdits } : {}),
       usage: asUsage(m.usage),
     });
   }
@@ -168,8 +348,12 @@ function serializeMessages(messages: ChatMsg[]): ChatMsg[] {
     role: m.role,
     text: m.text,
     ...(m.thinking ? { thinking: m.thinking } : {}),
+    ...(m.reasoning_content ? { reasoning_content: m.reasoning_content } : {}),
     ...(m.tools?.length ? { tools: m.tools } : {}),
     ...(m.toolResults?.length ? { toolResults: m.toolResults } : {}),
+    ...(m.toolTrace?.length ? { toolTrace: m.toolTrace } : {}),
+    ...(m.planSteps?.length ? { planSteps: m.planSteps } : {}),
+    ...(m.noteEdits?.length ? { noteEdits: m.noteEdits } : {}),
     ...(m.usage ? { usage: m.usage } : {}),
   }));
 }

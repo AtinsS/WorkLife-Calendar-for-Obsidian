@@ -1,4 +1,4 @@
-import { buildLoadSummary, findFreeSlot, type BusySlot } from "../freeSlot";
+import { buildLoadSummary, findFreeSlot, sameCalendarDayUID, type BusySlot } from "../freeSlot";
 
 describe("buildLoadSummary", () => {
   it("marks free days", () => {
@@ -47,5 +47,15 @@ describe("findFreeSlot", () => {
 
   it("returns null when the day has no room left", () => {
     expect(findFreeSlot([{ scheduledTime: "09:00", endTime: "21:00" }], 60)).toBeNull();
+  });
+});
+
+describe("sameCalendarDayUID", () => {
+  it("matches bare day-YYYY-MM-DD against timezone-suffixed dateUID", () => {
+    expect(sameCalendarDayUID("day-2026-12-24", "day-2026-12-24T00:00:00+03:00")).toBe(true);
+    expect(sameCalendarDayUID("day-2026-12-24T00:00:00+00:00", "day-2026-12-24T00:00:00+03:00")).toBe(true);
+    expect(sameCalendarDayUID("day-2026-12-24", "day-2026-12-25T00:00:00+03:00")).toBe(false);
+    expect(sameCalendarDayUID("", "day-2026-12-24")).toBe(false);
+    expect(sameCalendarDayUID("", "")).toBe(true);
   });
 });

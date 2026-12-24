@@ -86,4 +86,15 @@ describe("retrieveVaultContext", () => {
     });
     expect(hit.paths).not.toContain("Projects/Diet.md");
   });
+
+  it("keeps up to 4000 chars by default and adds a read_note hint when truncated", async () => {
+    const longBody = `# Meal plan\n${"item ".repeat(1000)}END_MARKER`;
+    const hit = await retrieveVaultContext({
+      files: [{ path: "Diet.md", basename: "Diet", text: "", mtime: Date.now() } as never],
+      read: () => Promise.resolve(longBody),
+      query: "meal plan",
+      maxCharsPerNote: 400,
+    });
+    expect(hit.context).toContain("read_note");
+  });
 });

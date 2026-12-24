@@ -68,6 +68,10 @@ function apiHeaders(conn: AiConnection): Record<string, string> {
 export interface AiChatMessage {
   role: string;
   content: string;
+  /** Reasoning trace returned by thinking models (e.g. Xiaomi MiMo, DeepSeek). */
+  reasoning_content?: string;
+  /** Structured reasoning blocks returned by OpenAI-compatible gateways (e.g. OpenRouter). */
+  reasoning_details?: unknown;
   /** Assistant turn that requested tool runs (followed by role:"tool" results). */
   tool_calls?: AiToolCall[];
   /** Correlates a role:"tool" result with the assistant's tool call. */
@@ -97,12 +101,20 @@ export interface AiToolDefinition {
   parameters: Record<string, unknown>;
 }
 
+export interface AiStreamMeta {
+  reasoning: string;
+  finishReason?: string;
+  reasoningDetails?: unknown;
+}
+
 export interface StreamChatOptions {
   signal?: AbortSignal;
   onDelta?: (delta: string, full: string) => void;
   /** Reasoning/thinking stream (Qwen3 reasoning_content, Ollama message.thinking). */
   onReasoning?: (delta: string, full: string) => void;
   onProgress?: (stage: "connecting" | "streaming" | "fallback" | "done" | "parsing") => void;
+  /** Receives reasoning trace and finish_reason once the turn ends (streamed or not). */
+  onMeta?: (meta: AiStreamMeta) => void;
   format?: string;
   temperature?: number;
   /** Nucleus sampling 0–1; undefined = model default. */
@@ -119,6 +131,10 @@ export interface StreamChatOptions {
   onToolCalls?: (calls: AiToolCall[]) => void;
   /** Token counts from the backend (absent when the provider reports none). */
   onUsage?: (usage: AiTokenUsage) => void;
+  /** Force reasoning_content on OpenAI-compatible assistant turns (e.g. MiMo / DeepSeek thinking). */
+  requireReasoningContent?: boolean;
+  /** Omit temperature/top_p on OpenAI-compatible requests (retry for strict reasoning endpoints). */
+  omitSampling?: boolean;
 }
 
 export interface AiConnectionResult {
@@ -169,20 +185,33 @@ export async function testAiModel(
 }
 
 /**
- * Rough token budget for the request: chars/3 + response headroom.
+ * Rough token budget for the request: multilingual-aware chars/2 + tool schemas + response headroom.
  * Without an explicit num_ctx Ollama keeps the model's default (often 2–4k) and
  * silently truncates long notes — tasks at the end of the file were missed.
  */
-function estimateNumCtx(messages: AiChatMessage[]): number {
-  const chars = messages.reduce(
+function estimateNumCtx(messages: AiChatMessage[], tools?: AiToolDefinition[]): number {
+  const msgChars = messages.reduce(
     (n, m) =>
       n +
       (m.content?.length ?? 0) +
-      (m.tool_calls?.reduce((k, c) => k + c.name.length + 80, 0) ?? 0),
+      (m.reasoning_content?.length ?? 0) +
+      (m.tool_calls?.reduce((k, c) => k + c.name.length + JSON.stringify(c.args ?? {}).length + 80, 0) ?? 0),
     0,
   );
-  const needed = Math.ceil(chars / 3) + 2048;
-  return Math.max(4096, Math.min(32768, needed));
+  const toolChars = tools?.length ? JSON.stringify(tools).length : 0;
+  const needed = Math.ceil((msgChars + toolChars) / 2) + 2048;
+  return Math.max(4096, Math.min(65536, needed));
+}
+
+/** Does this model name belong to the Xiaomi MiMo family? */
+export function isMimoModel(model: string): boolean {
+  return /mimo/i.test(model || "");
+}
+
+export interface WireMessageOptions {
+  model?: string;
+  think?: boolean;
+  requireReasoningContent?: boolean;
 }
 
 /**
@@ -191,13 +220,32 @@ function estimateNumCtx(messages: AiChatMessage[]): number {
  * `tool_call_id` on results; Ollama takes `arguments` as an object and labels
  * result messages with `tool_name`.
  */
-export function toWireMessages(conn: AiConnection, messages: AiChatMessage[]): unknown[] {
+export function toWireMessages(
+  conn: AiConnection,
+  messages: AiChatMessage[],
+  opts?: WireMessageOptions,
+): unknown[] {
   const openai = isOpenAiCompatible(conn);
+  const mimoThinking =
+    openai && Boolean(opts?.model && isMimoModel(opts.model) && opts.think !== false);
+  const requireReasoning = openai && Boolean(opts?.requireReasoningContent);
   return messages.map((m) => {
     const out: Record<string, unknown> = {
       role: m.role,
       content: m.content ?? "",
     };
+    if (m.role === "assistant" && openai) {
+      if (m.reasoning_content !== undefined) {
+        out.reasoning_content = m.reasoning_content;
+      } else if (m.tool_calls?.length && (requireReasoning || mimoThinking)) {
+        out.reasoning_content = "";
+      } else if (requireReasoning) {
+        out.reasoning_content = "";
+      }
+      if (m.reasoning_details !== undefined) {
+        out.reasoning_details = m.reasoning_details;
+      }
+    }
     if (m.tool_calls?.length) {
       out.tool_calls = m.tool_calls.map((c) => {
         const fn = { name: c.name, arguments: openai ? JSON.stringify(c.args ?? {}) : c.args ?? {} };
@@ -276,14 +324,33 @@ export class ToolCallAccumulator {
   ingest(raws: unknown[]): void {
     for (const item of raws) {
       const raw = normalizeRawToolCall(item);
-      const index = raw.index ?? this.slots.length;
+      const lastSlot = this.slots[this.slots.length - 1];
+      const isContinuationWithoutIndex =
+        raw.index === undefined &&
+        Boolean(lastSlot) &&
+        ((!raw.id && !raw.name) ||
+          (!raw.id &&
+            Boolean(raw.name) &&
+            raw.name === lastSlot.name &&
+            !lastSlot.args &&
+            typeof raw.arguments === "string"));
+      const index =
+        raw.index !== undefined
+          ? raw.index
+          : isContinuationWithoutIndex
+            ? this.slots.length - 1
+            : this.slots.length;
       let slot = this.slots[index];
       if (!slot) {
         slot = { id: "", name: "", argsRaw: "", args: null, index };
         this.slots[index] = slot;
       }
       if (raw.id) slot.id = raw.id;
-      if (raw.name) slot.name = (slot.name || "") + raw.name;
+      if (raw.name) {
+        if (!slot.name) slot.name = raw.name;
+        else if (raw.name.startsWith(slot.name)) slot.name = raw.name;
+        else if (!slot.name.endsWith(raw.name)) slot.name += raw.name;
+      }
       if (typeof raw.arguments === "string") slot.argsRaw += raw.arguments;
       else if (raw.arguments && typeof raw.arguments === "object") slot.args = raw.arguments;
     }
@@ -324,7 +391,7 @@ export function thinkingBodyFields(
   model: string,
   think: boolean | undefined,
 ): Record<string, unknown> {
-  if (think !== false || !/mimo/i.test(model)) return {};
+  if (think !== false || !isMimoModel(model)) return {};
   return { reasoning_effort: "none" };
 }
 
@@ -336,7 +403,11 @@ function chatRequestBody(
   stream: boolean,
 ): Record<string, unknown> {
   const temperature = opts.temperature ?? 0.1;
-  const wireMessages = toWireMessages(conn, messages);
+  const wireMessages = toWireMessages(conn, messages, {
+    model,
+    think: opts.think,
+    requireReasoningContent: opts.requireReasoningContent,
+  });
   const tools = opts.tools?.length ? toWireTools(opts.tools) : undefined;
   if (isOpenAiCompatible(conn)) {
     // No response_format here: LM Studio rejects {"type":"json_object"} with 400 on
@@ -346,8 +417,8 @@ function chatRequestBody(
       model,
       messages: wireMessages,
       stream,
-      temperature,
-      ...(opts.topP !== undefined ? { top_p: opts.topP } : {}),
+      ...(opts.omitSampling ? {} : { temperature }),
+      ...(!opts.omitSampling && opts.topP !== undefined ? { top_p: opts.topP } : {}),
       ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
       ...(tools ? { tools } : {}),
       // Ask for the usage block on the closing chunk — servers that dislike the
@@ -368,7 +439,7 @@ function chatRequestBody(
       num_ctx:
         opts.contextSize && opts.contextSize > 0
           ? opts.contextSize
-          : estimateNumCtx(messages),
+          : estimateNumCtx(messages, opts.tools),
       ...(opts.topP !== undefined ? { top_p: opts.topP } : {}),
       ...(opts.maxTokens ? { num_predict: opts.maxTokens } : {}),
     },
@@ -454,20 +525,45 @@ export function extractUsage(conn: AiConnection, obj: unknown): AiTokenUsage | n
 
 function extractReasoning(conn: AiConnection, obj: unknown): string {
   const o = obj as {
-    message?: { thinking?: string };
+    message?: { thinking?: string; reasoning_content?: string; reasoning?: string };
     choices?: Array<{
-      delta?: { reasoning_content?: string };
-      message?: { reasoning_content?: string };
+      delta?: { reasoning_content?: string; reasoning?: string };
+      message?: { reasoning_content?: string; reasoning?: string };
     }>;
   };
   if (isOpenAiCompatible(conn)) {
     return (
       o.choices?.[0]?.delta?.reasoning_content ??
+      o.choices?.[0]?.delta?.reasoning ??
       o.choices?.[0]?.message?.reasoning_content ??
+      o.choices?.[0]?.message?.reasoning ??
       ""
     );
   }
-  return o.message?.thinking ?? "";
+  return o.message?.thinking ?? o.message?.reasoning_content ?? "";
+}
+
+function extractReasoningDetails(conn: AiConnection, obj: unknown): unknown {
+  if (!isOpenAiCompatible(conn)) return undefined;
+  const o = obj as {
+    choices?: Array<{
+      delta?: { reasoning_details?: unknown };
+      message?: { reasoning_details?: unknown };
+    }>;
+  };
+  return o.choices?.[0]?.delta?.reasoning_details ?? o.choices?.[0]?.message?.reasoning_details;
+}
+
+function extractFinishReason(conn: AiConnection, obj: unknown): string | undefined {
+  const o = obj as {
+    done_reason?: string;
+    choices?: Array<{ finish_reason?: string | null }>;
+  };
+  if (isOpenAiCompatible(conn)) {
+    const r = o.choices?.[0]?.finish_reason;
+    return typeof r === "string" && r ? r : undefined;
+  }
+  return typeof o.done_reason === "string" && o.done_reason ? o.done_reason : undefined;
 }
 
 /** Rejects with AbortError as soon as the signal fires (requestUrl has no abort). */
@@ -505,6 +601,8 @@ export async function streamAiChat(
   const body = chatRequestBody(conn, model, effectiveMessages, opts, true);
   const label = AI_PROVIDER_LABEL[conn.provider];
   let reasoningFull = "";
+  let finishReason: string | undefined;
+  let reasoningDetails: unknown;
   const toolAcc = new ToolCallAccumulator();
   let toolCallsFired = false;
   let usage: AiTokenUsage | null = null;
@@ -519,6 +617,9 @@ export async function streamAiChat(
   const fireUsage = () => {
     if (usage) opts.onUsage?.(usage);
     usage = null;
+  };
+  const fireMeta = () => {
+    opts.onMeta?.({ reasoning: reasoningFull, finishReason, reasoningDetails });
   };
 
   opts.onProgress?.("connecting");
@@ -535,20 +636,33 @@ export async function streamAiChat(
       signal: opts.signal,
     });
     if (!resp.ok) {
-      throw new Error(`${label} HTTP ${resp.status}`);
+      let detail = "";
+      try {
+        detail = (await resp.text()).trim().slice(0, 500);
+      } catch {
+        /* ignore unreadable error body */
+      }
+      throw new Error(detail ? `${label} HTTP ${resp.status}: ${detail}` : `${label} HTTP ${resp.status}`);
     }
 
     const contentType = resp.headers.get("content-type") ?? "";
-    if (contentType.includes("application/json") && !resp.body) {
+    if (contentType.includes("application/json") && typeof resp.json === "function") {
       const data: unknown = await resp.json();
       const reasoning = extractReasoning(conn, data);
-      if (reasoning) opts.onReasoning?.(reasoning, reasoning);
+      if (reasoning) {
+        reasoningFull = reasoning;
+        opts.onReasoning?.(reasoning, reasoning);
+      }
+      const details = extractReasoningDetails(conn, data);
+      if (details !== undefined) reasoningDetails = details;
+      finishReason = extractFinishReason(conn, data) ?? finishReason;
       toolAcc.ingest(rawToolCallsOf(conn, data));
       usage = extractUsage(conn, data) ?? usage;
       const content = extractContent(conn, data);
       if (content) opts.onDelta?.(content, content);
       fireToolCalls();
       fireUsage();
+      fireMeta();
       opts.onProgress?.("done");
       return content;
     }
@@ -576,6 +690,9 @@ export async function streamAiChat(
           reasoningFull += reasoning;
           opts.onReasoning?.(reasoning, reasoningFull);
         }
+        const details = extractReasoningDetails(conn, obj);
+        if (details !== undefined) reasoningDetails = details;
+        finishReason = extractFinishReason(conn, obj) ?? finishReason;
         toolAcc.ingest(rawToolCallsOf(conn, obj));
         usage = extractUsage(conn, obj) ?? usage;
         const delta = extractDelta(conn, obj);
@@ -606,6 +723,7 @@ export async function streamAiChat(
 
     fireToolCalls();
     fireUsage();
+    fireMeta();
     opts.onProgress?.("done");
     return full;
   } catch (e) {
@@ -625,16 +743,24 @@ export async function streamAiChat(
       abortRejection(opts.signal),
     ]);
     if (resp.status !== 200) {
-      throw new Error(`${label} HTTP ${resp.status}: ${resp.text}`);
+      const detail = (resp.text || "").trim().slice(0, 500);
+      throw new Error(detail ? `${label} HTTP ${resp.status}: ${detail}` : `${label} HTTP ${resp.status}`);
     }
     const reasoning = extractReasoning(conn, resp.json);
-    if (reasoning) opts.onReasoning?.(reasoning, reasoning);
+    if (reasoning) {
+      reasoningFull = reasoning;
+      opts.onReasoning?.(reasoning, reasoning);
+    }
+    const details = extractReasoningDetails(conn, resp.json);
+    if (details !== undefined) reasoningDetails = details;
+    finishReason = extractFinishReason(conn, resp.json) ?? finishReason;
     toolAcc.ingest(rawToolCallsOf(conn, resp.json));
     usage = extractUsage(conn, resp.json) ?? usage;
     const content = extractContent(conn, resp.json);
     if (content) opts.onDelta?.(content, content);
     fireToolCalls();
     fireUsage();
+    fireMeta();
     opts.onProgress?.("done");
     return content;
   }

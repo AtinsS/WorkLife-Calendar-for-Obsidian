@@ -10,6 +10,7 @@ import { loadTaskData, saveTaskData, generateId } from "./storage";
 import { startTimer, resumeTimer, stopTimer, addTimeLog } from "./TimerManager";
 import { settings } from "../ui/stores";
 import { tRaw } from "../i18n";
+import { dateStrFromUID, sameCalendarDayUID } from "./freeSlot";
 
 let pluginInstance: CalendarPlugin | null = null;
 let saveTimeout: number | null = null;
@@ -200,12 +201,111 @@ export function normalizeRecurringSeries(list: ITask[]): { tasks: ITask[]; chang
 export const tasks = writable<ITask[]>([]);
 export const projects = writable<IProject[]>([]);
 export const selectedDate = writable<DateUID | null>(null);
+let selectedDateWasSet = false;
+let selectedDateTrackingReady = false;
+selectedDate.subscribe(() => {
+  if (selectedDateTrackingReady) {
+    selectedDateWasSet = true;
+  }
+});
+selectedDateTrackingReady = true;
+
+/** True once `selectedDate` was explicitly set (by user action, calendar click, or AI task reveal). */
+export function isSelectedDateInitialized(): boolean {
+  return selectedDateWasSet;
+}
+
+export function resetSelectedDateInitializedForTests(): void {
+  selectedDateWasSet = false;
+}
+
 export const activeTab = writable<TaskTab>("all");
 export const taskFilter = writable<{
   projectId: string | null;
 }>({
   projectId: null,
 });
+
+/** Snapshot of tasks created/updated by AI tools so TaskPanel can highlight and reveal them. */
+export interface AiTasksRevealInfo {
+  taskIds: string[];
+  dates: string[];
+  allUndated: boolean;
+  at: number;
+}
+
+export const aiTasksReveal = writable<AiTasksRevealInfo | null>(null);
+
+export function clearAiTasksReveal(): void {
+  aiTasksReveal.set(null);
+}
+
+export function resetTaskViewStateForTests(): void {
+  selectedDate.set(null);
+  selectedDateWasSet = false;
+  activeTab.set("all");
+  taskFilter.set({ projectId: null });
+  aiTasksReveal.set(null);
+}
+
+/**
+ * Ensure tasks created/updated by AI tools are immediately visible in the Task list:
+ * clears conflicting status/project/date filters and selects the target day
+ * (or «Все задачи» / «Входящие») when the new tasks would otherwise be hidden.
+ */
+export function revealAiCreatedTasks(createdTasks: ITask[]): void {
+  if (!createdTasks.length) return;
+
+  const dated = createdTasks.filter((t) => Boolean(dateStrFromUID(t.dateUID)));
+  const undated = createdTasks.filter((t) => !dateStrFromUID(t.dateUID));
+  const uniqueDates = [
+    ...new Set(dated.map((t) => dateStrFromUID(t.dateUID)).filter((d): d is string => Boolean(d))),
+  ].sort();
+  const allUndated = dated.length === 0 && undated.length > 0;
+
+  // 1. Status / Inbox tab: switch away if the active tab would hide the newly created tasks.
+  const curTab = get(activeTab);
+  if (allUndated) {
+    activeTab.set("inbox");
+  } else {
+    const statuses = new Set(createdTasks.map((t) => t.status));
+    const visibleInCurrentTab =
+      curTab === "all" ||
+      (curTab === "inbox" && undated.length > 0) ||
+      (curTab !== "inbox" && statuses.has(curTab));
+    if (!visibleInCurrentTab) {
+      activeTab.set("all");
+    }
+  }
+
+  // 2. Project filter: clear if active filter points at a different project.
+  const curProjectId = get(taskFilter).projectId;
+  if (curProjectId && !createdTasks.some((t) => t.projectId === curProjectId)) {
+    taskFilter.update((f) => ({ ...f, projectId: null }));
+  }
+
+  // 3. Selected date: reveal the day (or «Все задачи» for multi-day batches, «Входящие» for undated).
+  if (!allUndated) {
+    if (uniqueDates.length === 1) {
+      const targetDayUID = `day-${uniqueDates[0]}`;
+      const curDate = get(selectedDate);
+      if (!curDate || !sameCalendarDayUID(curDate, targetDayUID)) {
+        selectedDate.set(targetDayUID);
+      } else {
+        selectedDateWasSet = true;
+      }
+    } else if (uniqueDates.length > 1) {
+      selectedDate.set(null);
+    }
+  }
+
+  aiTasksReveal.set({
+    taskIds: createdTasks.map((t) => t.id),
+    dates: uniqueDates,
+    allUndated,
+    at: Date.now(),
+  });
+}
 
 export const timeLogs = writable<TimeLog[]>([]);
 export const checklists = writable<IChecklistItem[]>([]);

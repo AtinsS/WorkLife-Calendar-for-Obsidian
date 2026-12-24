@@ -97,6 +97,41 @@ describe("parseSnapshot", () => {
       { role: "assistant", text: "hi!", thinking: "hmm" },
     ]);
   });
+
+  it("preserves toolTrace, reasoning_content and noteEdits across parse and serialize", () => {
+    const parsed = must(
+      parseSnapshot({
+        files: [],
+        pinnedPaths: [],
+        contextLabel: "",
+        messages: [
+          { role: "user", text: "работай" },
+          {
+            role: "assistant",
+            text: "Готово",
+            reasoning_content: "step 1",
+            tools: ["read_note", "replace_in_note"],
+            toolTrace: [
+              { id: "c1", name: "read_note", args: { path: "A.md" }, output: "note body" },
+            ],
+            noteEdits: [
+              { path: "Folder/A.md", action: "edited", added: 4, removed: 1, warnings: [] },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(parsed.messages[1].reasoning_content).toBe("step 1");
+    expect(parsed.messages[1].toolTrace).toEqual([
+      { id: "c1", name: "read_note", args: { path: "A.md" }, output: "note body" },
+    ]);
+    expect(parsed.messages[1].noteEdits).toEqual([
+      { path: "Folder/A.md", action: "edited", added: 4, removed: 1 },
+    ]);
+    expect("toolTrace" in parsed.messages[0]).toBe(false);
+    expect("reasoning_content" in parsed.messages[0]).toBe(false);
+    expect("noteEdits" in parsed.messages[0]).toBe(false);
+  });
 });
 
 describe("save / load round trip", () => {
@@ -240,5 +275,31 @@ describe("multi-session store", () => {
     expect(store.activeId).toBe("s1");
     expect(store.sessions).toHaveLength(1);
     expect(parseStore({ sessions: "nope" }).sessions).toHaveLength(0);
+  });
+
+  it("persists and restores planSteps with action, result, and executed tools", async () => {
+    const app = createMockApp();
+    const original = snap({
+      messages: [
+        { role: "user", text: "analyze" },
+        {
+          role: "assistant",
+          text: "done",
+          planSteps: [
+            {
+              id: "s1",
+              title: "Собрать данные",
+              status: "done",
+              action: "Читаю Skillbox",
+              result: "Загружено 117 вакансий",
+              tools: [{ name: "analyze_data", target: "skillbox", summary: "Analyzed 117 vacancies" }],
+            },
+          ],
+        },
+      ],
+    });
+    await saveAiChatSnapshot(app, original);
+    const loaded = await loadAiChatSnapshot(app);
+    expect(loaded?.messages[1].planSteps).toEqual(original.messages[1].planSteps);
   });
 });

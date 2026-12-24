@@ -20,7 +20,7 @@ import { activeFile, dailyNotes, weeklyNotes, settings } from "./ui/stores";
 import { customTagsSource, streakSource, wordCountSource, holidaySource } from "./ui/sources";
 import { subscriptionCalendars } from "./services/calendarSubscriptions";
 
-import { tasks, selectedDate } from "./task-tracker/stores";
+import { tasks, selectedDate, isSelectedDateInitialized } from "./task-tracker/stores";
 import { taskDotSource } from "./task-tracker/taskDotSource";
 import { habitSource } from "./habit-tracker/habitSource";
 import { QuickAddModal } from "./task-tracker/QuickAddModal";
@@ -64,7 +64,9 @@ export default class CalendarView extends ItemView {
   onOpen(): Promise<void> {
     this.contentEl.empty();
     if (this.calendar) { this.calendar.$destroy(); this.calendar = null; }
-    selectedDate.set(getDateUID(momentFn(), "day"));
+    if (!isSelectedDateInitialized()) {
+      selectedDate.set(getDateUID(momentFn(), "day"));
+    }
 
     const sources = [customTagsSource, streakSource, wordCountSource, taskDotSource, habitSource, holidaySource];
     this.app.workspace.trigger(TRIGGER_ON_OPEN, sources);

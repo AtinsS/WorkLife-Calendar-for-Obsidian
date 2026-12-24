@@ -9,6 +9,7 @@ import {
 } from "obsidian";
 import { get } from "svelte/store";
 import { locale, tRaw } from "../i18n";
+import { VIEW_TYPE_MOBILE_TASKS, VIEW_TYPE_TASKS } from "../constants";
 import { settings } from "../ui/stores";
 import { resolveModel } from "./OllamaService";
 import {
@@ -23,8 +24,17 @@ import {
   runChatAgent,
   type ChatStyle,
 } from "./chatAgent";
-import { filterEnabledTools } from "./aiChatTools";
+import {
+  filterEnabledTools,
+  isCasualChatMessage,
+  selectToolsForTurn,
+  applyPendingNoteEdits,
+  type ChatPlanStep,
+  type PendingNoteEdit,
+} from "./aiChatTools";
+import { formatDiffBadge } from "./noteEditVerify";
 import { openChatPicker } from "./ChatPickerModal";
+import { openChatInfoModal } from "./ChatInfoModal";
 import { openChatToolsModal } from "./ChatToolsModal";
 import {
   classifySpeechError,
@@ -60,8 +70,14 @@ import {
 import { fetchTopPages, withTimeout } from "./pageFetch";
 import { retrieveVaultContext } from "./vaultSearch";
 import { errorMessage } from "../utils/sanitize";
-import { renderInline, renderMarkdown } from "../ui/markdown";
-import { showTypingDots, showModelCaption } from "../ui/typingDots";
+import { renderInline, renderMarkdown, renderStreamingMarkdown } from "../ui/markdown";
+import {
+  showModelCaption,
+  showAgentProgress,
+  updateAgentProgress,
+  removeAgentProgress,
+  formatElapsedSeconds,
+} from "../ui/typingDots";
 import {
   saveAiChatSession,
   deleteAiChatSession,
@@ -72,12 +88,15 @@ import {
   type AiChatStore,
   type AiChatSnapshot,
   type ChatMsg,
+  type ChatNoteEditMeta,
+  type ChatPlanStepMeta,
 } from "./aiChatStorage";
 
-const MAX_CONTEXT_CHARS = 14000;
+const MAX_CONTEXT_CHARS = 40000;
+const MAX_CONTEXT_NOTE_CHARS = 20000;
 const MAX_FILES = 12;
 const MAX_MSG_CHARS = 6000;
-const MAX_SELECTION_CHARS = 4000;
+const MAX_SELECTION_CHARS = 8000;
 
 const STYLE_LABEL_KEY: Record<ChatStyle, string> = {
   open: "ai.askQa.styleOpen",
@@ -181,6 +200,12 @@ export class AiAskChat {
   private webSearchOn: boolean;
   private vaultRetrieveOn: boolean;
   private thinkingOn: boolean;
+  private planNoteEditsOn: boolean;
+  private analystModeOn: boolean;
+  /** Per-message undo handlers keyed by ChatMsg object (persists across re-renders in session). */
+  private msgToolUndo = new WeakMap<ChatMsg, () => Promise<void>>();
+  /** Pending unapplied Plan → Apply note edits keyed by ChatMsg object. */
+  private pendingPlansByMsg = new WeakMap<ChatMsg, PendingNoteEdit[]>();
   private lastWebSources: Array<{ title: string; url: string; snippet: string }> = [];
   /** Why the last turn has (no) web context — drives the system-prompt wording. */
   private lastWebOutcome: "off" | "skipped" | "empty" | "ok" = "off";
@@ -192,6 +217,8 @@ export class AiAskChat {
   private sessionId = "";
   private sessionPickerEl: HTMLElement | null = null;
   private liveToolsEl: HTMLElement | null = null;
+  /** Snapshots of attached notes already injected in full during this runtime chat. */
+  private injectedNoteStamps = new Map<string, InjectedNoteStamp>();
   /** @-mention popup over the composer. */
   private mentionEl: HTMLElement | null = null;
   private mentionQuery = "";
@@ -230,6 +257,8 @@ export class AiAskChat {
       aiWebSearchEnabled?: boolean;
       aiVaultRetrieveEnabled?: boolean;
       aiChatThinking?: boolean;
+      aiPlanNoteEdits?: boolean;
+      aiChatAnalystMode?: boolean;
     };
     this.userLabel = (opts.userName || "").trim() || tRaw("ai.askQa.you");
     this.aiLabel = (opts.aiName || "").trim() || tRaw("ai.askQa.ai");
@@ -237,6 +266,8 @@ export class AiAskChat {
     this.webSearchOn = opts.aiWebSearchEnabled === true;
     this.vaultRetrieveOn = opts.aiVaultRetrieveEnabled !== false;
     this.thinkingOn = opts.aiChatThinking === true;
+    this.planNoteEditsOn = opts.aiPlanNoteEdits === true;
+    this.analystModeOn = opts.aiChatAnalystMode === true;
   }
 
   /** Current note context — lets the hosting view stay in sync after a restore. */
@@ -265,6 +296,9 @@ export class AiAskChat {
   /** Attach the multi-session store (called once from the view after load). */
   attachStore(store: AiChatStore, sessionId?: string): void {
     this.store = store;
+    this.injectedNoteStamps.clear();
+    this.msgToolUndo = new WeakMap();
+    this.pendingPlansByMsg = new WeakMap();
     const active =
       store.sessions.find((s) => s.id === (sessionId ?? store.activeId)) ??
       store.sessions[0] ??
@@ -292,6 +326,9 @@ export class AiAskChat {
     this.abort = null;
     this.isRunning = false;
     this.messages = [];
+    this.injectedNoteStamps.clear();
+    this.msgToolUndo = new WeakMap();
+    this.pendingPlansByMsg = new WeakMap();
     this.lastWebSources = [];
     this.lastWebOutcome = "off";
     this.lastToolUndo = null;
@@ -323,6 +360,9 @@ export class AiAskChat {
     const session = this.store.sessions.find((s) => s.id === id);
     if (!session) return;
     this.sessionId = session.id;
+    this.injectedNoteStamps.clear();
+    this.msgToolUndo = new WeakMap();
+    this.pendingPlansByMsg = new WeakMap();
     const resolved = resolveSnapshotFiles(this.app, session);
     this.files = resolved.files;
     this.pinnedPaths = resolved.pinnedPaths;
@@ -402,6 +442,13 @@ export class AiAskChat {
     const menu = new Menu();
     menu.addItem((item) => {
       item
+        .setTitle(`＋ ${tRaw("ai.askQa.newChat")}`)
+        .setIcon("plus")
+        .onClick(() => this.newChat());
+    });
+    menu.addSeparator();
+    menu.addItem((item) => {
+      item
         .setTitle(tRaw("ai.askQa.copyChat"))
         .setIcon("copy")
         .onClick(() => void this.copyChat());
@@ -431,6 +478,21 @@ export class AiAskChat {
     menu.showAtMouseEvent(e);
   }
 
+  private openInfoModal(): void {
+    const voiceOn =
+      (get(settings) as { voiceControlEnabled?: boolean }).voiceControlEnabled !== false;
+    openChatInfoModal(this.app, {
+      modes: {
+        webSearchOn: this.webSearchOn,
+        vaultRetrieveOn: this.vaultRetrieveOn,
+        thinkingOn: this.thinkingOn,
+        planNoteEditsOn: this.planNoteEditsOn,
+        analystModeOn: this.analystModeOn,
+        voiceOn,
+      },
+    });
+  }
+
   mount(): void {
     this.root.empty();
     this.root.addClass("ai-ask-modal", "ai-ask-window");
@@ -443,16 +505,16 @@ export class AiAskChat {
     this.renderSessionPicker();
 
     const actions = headBar.createDiv({ cls: "ai-ask-head-actions" });
-    const newChatBtn = actions.createEl("button", {
-      cls: "ai-sch-btn ai-ask-icon-btn",
-      text: "＋",
+    const infoBtn = actions.createEl("button", {
+      cls: "ai-sch-btn ai-ask-icon-btn ai-ask-info-btn",
+      text: "ℹ",
       attr: {
         type: "button",
-        title: tRaw("ai.askQa.newChat"),
-        "aria-label": tRaw("ai.askQa.newChat"),
+        title: tRaw("ai.askQa.infoTitle"),
+        "aria-label": tRaw("ai.askQa.infoTitle"),
       },
     });
-    newChatBtn.addEventListener("click", () => this.newChat());
+    infoBtn.addEventListener("click", () => this.openInfoModal());
 
     const overflowBtn = actions.createEl("button", {
       cls: "ai-sch-btn ai-ask-icon-btn",
@@ -1199,6 +1261,7 @@ export class AiAskChat {
   private setStatus(text: string, kind: "idle" | "busy" | "error" = "idle"): void {
     if (!this.statusEl) return;
     this.statusEl.classList.remove("busy", "error", "ok");
+    this.statusEl.setAttribute("data-kind", kind);
     if (kind === "busy") this.statusEl.classList.add("busy");
     if (kind === "error") this.statusEl.classList.add("error");
     const label = this.statusEl.querySelector(".ai-sch-status-text");
@@ -1322,6 +1385,46 @@ export class AiAskChat {
       writeChatOption(this.app, { aiChatThinking: this.thinkingOn });
       this.renderBarToggles();
     });
+
+    const planBtn = row.createEl("button", {
+      cls: `ai-sch-btn ai-ask-bar-btn ai-ask-websearch-btn${this.planNoteEditsOn ? " is-active" : ""}`,
+      text: "\u{1F4CB}",
+      attr: {
+        type: "button",
+        title: `${tRaw("ai.askQa.planModeBtn")} — ${tRaw("ai.askQa.planModeHint")}`,
+        "aria-label": tRaw("ai.askQa.planModeBtn"),
+        "aria-pressed": this.planNoteEditsOn ? "true" : "false",
+      },
+    });
+    planBtn.addEventListener("click", () => {
+      this.planNoteEditsOn = !this.planNoteEditsOn;
+      settings.update((s) => ({ ...s, aiPlanNoteEdits: this.planNoteEditsOn }));
+      writeChatOption(this.app, { aiPlanNoteEdits: this.planNoteEditsOn });
+      this.renderBarToggles();
+    });
+
+    const analystBtn = row.createEl("button", {
+      cls: `ai-sch-btn ai-ask-bar-btn ai-ask-websearch-btn ai-ask-analyst-btn${this.analystModeOn ? " is-active" : ""}`,
+      text: "\u{1F52C}",
+      attr: {
+        type: "button",
+        title: `${tRaw("ai.askQa.analystModeBtn")} — ${tRaw("ai.askQa.analystModeHint")}`,
+        "aria-label": tRaw("ai.askQa.analystModeBtn"),
+        "aria-pressed": this.analystModeOn ? "true" : "false",
+      },
+    });
+    analystBtn.addEventListener("click", () => {
+      this.analystModeOn = !this.analystModeOn;
+      if (this.analystModeOn && !this.webSearchOn) {
+        this.webSearchOn = true;
+        settings.update((s) => ({ ...s, aiWebSearchEnabled: true, aiChatAnalystMode: true }));
+        writeChatOption(this.app, { aiWebSearchEnabled: true, aiChatAnalystMode: true });
+      } else {
+        settings.update((s) => ({ ...s, aiChatAnalystMode: this.analystModeOn }));
+        writeChatOption(this.app, { aiChatAnalystMode: this.analystModeOn });
+      }
+      this.renderBarToggles();
+    });
   }
 
   /** Undo control for the last write-tool batch (create/update/delete/notes). */
@@ -1436,6 +1539,15 @@ export class AiAskChat {
   ): Promise<string> {
     if (!this.webSearchOn) {
       this.lastWebOutcome = "off";
+      return "";
+    }
+    // In Analyst Mode or when the message already contains an explicit URL, let the agent's
+    // `analyze_sources` / `analyze_data` / `fetch_page` tools fetch and analyze that URL directly
+    // instead of running a redundant pre-turn keyword search.
+    const hasExplicitUrl = /https?:\/\/[^\s"'<>()[\]]+/i.test(text);
+    if (this.analystModeOn || hasExplicitUrl) {
+      this.lastWebOutcome = "skipped";
+      this.setStatus("");
       return "";
     }
 
@@ -1576,7 +1688,7 @@ export class AiAskChat {
     el.empty();
     for (let i = 0; i < this.messages.length; i++) {
       const m = this.messages[i];
-      this.appendBubble(el, m.role, m.text, false, m.thinking, m.tools, m.usage, m.toolResults, i);
+      this.appendBubble(el, m.role, m.text, false, m.thinking, m.tools, m.usage, m.toolResults, i, m);
     }
     el.scrollTop = el.scrollHeight;
   }
@@ -1625,9 +1737,8 @@ export class AiAskChat {
     avatar.createSpan({ text: "✨" });
     const col = row.createDiv({ cls: "ai-ask-msg-col" });
     col.createDiv({ cls: "ai-ask-msg-who", text: this.aiLabel });
-    this.streamBodyEl = col.createDiv({ cls: "ai-ask-msg-body is-streaming" });
-    // Animation only — no partial word fragments while generating
-    showTypingDots(this.streamBodyEl);
+    this.streamBodyEl = col.createDiv({ cls: "ai-ask-msg-body is-streaming has-live-layout" });
+    showAgentProgress(this.streamBodyEl, { statusText: tRaw("ai.askQa.agentConnecting") });
     el.scrollTop = el.scrollHeight;
   }
 
@@ -1654,6 +1765,7 @@ export class AiAskChat {
     usage?: AiTokenUsage,
     toolResults?: string[],
     msgIndex?: number,
+    msgObj?: ChatMsg,
   ): void {
     const row = host.createDiv({
       cls: `ai-ask-msg ai-ask-msg--${role}${streaming ? " is-streaming-row" : ""}`,
@@ -1675,7 +1787,7 @@ export class AiAskChat {
     if (!text.trim()) {
       // An empty answer after tool calls still deserves a real bubble — no eternal dots.
       if (!tools?.length) {
-        showTypingDots(body);
+        showAgentProgress(body, { statusText: tRaw("ai.askQa.agentWaiting") });
         return;
       }
       body.createDiv({ cls: "ai-sch-out-p", text: tRaw("ai.askQa.toolsDone") });
@@ -1708,18 +1820,96 @@ export class AiAskChat {
       }
     }
 
-    // Which tools the model ran for this answer — transparency for tool calls.
-    if (role === "assistant" && tools?.length) {
-      const toolsEl = col.createDiv({
-        cls: "ai-ask-msg-tools",
-        text: `🔧 ${tRaw("ai.askQa.toolsUsed", { names: tools.join(", ") })}`,
-      });
-      if (toolResults?.length) {
-        const list = toolsEl.createEl("ul", { cls: "ai-ask-msg-tools-list" });
-        for (const line of toolResults) {
-          list.createEl("li", { cls: "ai-ask-msg-tools-li", text: line });
-        }
+    // Model-authored step plan (expandable step chips) saved on completed messages.
+    if (role === "assistant" && msgObj?.planSteps?.length && !streaming) {
+      this.renderMessagePlanSteps(col, msgObj.planSteps);
+    }
+
+    // Transparent note edits: clickable edited-note chips, +N/-M diff stats,
+    // markdown integrity warnings, per-message Undo, and Plan → Apply card.
+    if (role === "assistant" && msgObj && !streaming) {
+      const pendingPlan = this.pendingPlansByMsg.get(msgObj);
+      if (pendingPlan && pendingPlan.length > 0) {
+        this.renderPendingPlanCard(col, msgObj, pendingPlan);
       }
+      const noteEdits = msgObj.noteEdits;
+      const hasUndo = this.msgToolUndo.has(msgObj);
+      if (noteEdits?.length || hasUndo) {
+        this.renderNoteEditsBlock(col, msgObj, noteEdits ?? [], hasUndo);
+      }
+    }
+
+    // Quick jump to the Task list when AI created/updated tasks in this reply.
+    if (
+      role === "assistant" &&
+      !streaming &&
+      tools?.some((t) => AI_TASK_MUTATION_TOOLS.has(t)) &&
+      !(msgObj?.noteEdits?.length && msgObj.noteEdits.every((e) => e.undone) && !this.msgToolUndo.has(msgObj))
+    ) {
+      const openTasksBtn = col.createEl("button", {
+        cls: "ai-sch-btn ai-sch-btn-ghost ai-ask-open-tasks-btn",
+        attr: {
+          type: "button",
+          title: tRaw("ai.askQa.openTasksListHint"),
+        },
+      });
+      openTasksBtn.createSpan({ cls: "ai-ask-open-tasks-icon", text: "📋" });
+      openTasksBtn.createSpan({ text: tRaw("ai.askQa.openTasksList") });
+      openTasksBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openTasksView();
+      });
+    }
+
+    // Actionable analytical report bar: save report to a note or turn findings into tasks.
+    const isAnalyticalReply =
+      role === "assistant" &&
+      !streaming &&
+      text.trim().length >= 80 &&
+      Boolean(
+        tools?.some((t) => ANALYSTICAL_TOOLS.has(t)) ||
+          (this.analystModeOn && tools?.length),
+      );
+    if (isAnalyticalReply) {
+      const actionsBar = col.createDiv({ cls: "ai-ask-report-actions" });
+      const saveReportBtn = actionsBar.createEl("button", {
+        cls: "ai-sch-btn ai-sch-btn-ghost ai-ask-report-action-btn",
+        attr: {
+          type: "button",
+          title: tRaw("ai.askQa.saveReportToNoteHint"),
+        },
+      });
+      saveReportBtn.createSpan({ text: `📝 ${tRaw("ai.askQa.saveReportToNote")}` });
+      saveReportBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void this.saveAnalysisReportToNote(text, saveReportBtn);
+      });
+
+      const makeTasksBtn = actionsBar.createEl("button", {
+        cls: "ai-sch-btn ai-sch-btn-ghost ai-ask-report-action-btn",
+        attr: {
+          type: "button",
+          title: tRaw("ai.askQa.tasksFromAnalysis"),
+        },
+      });
+      makeTasksBtn.createSpan({ text: `✅ ${tRaw("ai.askQa.tasksFromAnalysis")}` });
+      makeTasksBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const prompt = tRaw("ai.askQa.tasksFromAnalysisPrompt");
+        if (!this.isRunning) {
+          this.sendText(prompt);
+        } else {
+          this.prefill(prompt);
+        }
+      });
+    }
+
+    // Collapsible tool activity summary — hidden by default, expandable on click.
+    if (role === "assistant" && tools?.length) {
+      this.renderToolsSummaryAccordion(col, tools, toolResults);
     }
 
     // Tokens spent on this answer (when the backend reports them).
@@ -1738,6 +1928,344 @@ export class AiAskChat {
 
     // Message actions live in the right-click menu (a hover bar squashes narrow panes)
     this.mountMsgActions(body, role, text, msgIndex);
+  }
+
+  /** Render collapsible tool-activity accordion (collapsed by default, expands on click). */
+  private renderToolsSummaryAccordion(
+    col: HTMLElement,
+    tools: ReadonlyArray<string>,
+    toolResults?: ReadonlyArray<string>,
+  ): void {
+    const toolsEl = col.createDiv({ cls: "ai-ask-msg-tools is-collapsed" });
+    const items = buildToolActivitySummary(tools, toolResults);
+    const groupedNames = groupToolNameCounts(tools);
+    const hasDetails = items.length > 0;
+
+    const toggle = toolsEl.createEl("button", {
+      cls: "ai-ask-msg-tools-toggle",
+      attr: {
+        type: "button",
+        "aria-expanded": "false",
+        title: tRaw("ai.askQa.toolsToggleHint"),
+      },
+    });
+    toggle.createSpan({ cls: "ai-ask-msg-tools-icon", text: "🔧" });
+
+    const pills = toggle.createSpan({ cls: "ai-ask-msg-tools-pills" });
+    for (const { name, count } of groupedNames) {
+      pills.createSpan({
+        cls: "ai-ask-tool-pill",
+        text: count > 1 ? `${name} ×${count}` : name,
+      });
+    }
+
+    if (hasDetails) {
+      const meta = toggle.createSpan({ cls: "ai-ask-msg-tools-meta" });
+      meta.createSpan({
+        cls: "ai-ask-msg-tools-count",
+        text: String(items.length),
+      });
+      const caret = meta.createSpan({ cls: "ai-ask-msg-tools-caret", text: "▸" });
+
+      const body = toolsEl.createDiv({ cls: "ai-ask-msg-tools-body is-collapsed" });
+      body.hidden = true;
+      const list = body.createEl("ul", { cls: "ai-ask-msg-tools-list" });
+      for (const item of items) {
+        const li = list.createEl("li", {
+          cls: `ai-ask-msg-tools-li is-${item.kind}`,
+          attr: item.title ? { title: item.title } : undefined,
+        });
+        li.createSpan({ cls: "ai-ask-msg-tools-li-icon", text: item.icon });
+        li.createSpan({ cls: "ai-ask-msg-tools-li-text", text: item.text });
+        if (item.count && item.count > 1) {
+          li.createSpan({ cls: "ai-ask-msg-tools-li-count", text: `×${item.count}` });
+        }
+      }
+
+      toggle.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const nowCollapsed = !toolsEl.hasClass("is-collapsed");
+        toolsEl.toggleClass("is-collapsed", nowCollapsed);
+        body.toggleClass("is-collapsed", nowCollapsed);
+        body.hidden = nowCollapsed;
+        toggle.setAttribute("aria-expanded", nowCollapsed ? "false" : "true");
+        caret.textContent = nowCollapsed ? "▸" : "▾";
+      });
+    }
+  }
+
+  /** Render saved model-authored step plan as interactive expandable chips on a finished message. */
+  private renderMessagePlanSteps(col: HTMLElement, steps: ReadonlyArray<ChatPlanStepMeta>): void {
+    let expandedId: string | null = null;
+    const host = col.createDiv({ cls: "ai-ask-msg-plan" });
+    const draw = () => {
+      renderPlanStepsWidget(host, steps, {
+        expandedId,
+        onToggleStep: (stepId) => {
+          expandedId = expandedId === stepId ? null : stepId;
+          draw();
+        },
+      });
+    };
+    draw();
+  }
+
+  /** Activate the Task list view showing the newly created/updated tasks. */
+  private openTasksView(): void {
+    const ws = this.app.workspace;
+    const isMobile = typeof window !== "undefined" && window.innerWidth <= 768;
+    const viewType = isMobile ? VIEW_TYPE_MOBILE_TASKS : VIEW_TYPE_TASKS;
+    try {
+      const existing = ws.getLeavesOfType(viewType);
+      if (existing.length > 0) {
+        void ws.revealLeaf(existing[0]);
+        return;
+      }
+      const leaf = ws.getLeaf("tab");
+      if (leaf) {
+        void leaf.setViewState({ type: viewType, active: true });
+        void ws.revealLeaf(leaf);
+      }
+    } catch {
+      /* workspace unavailable in unit tests */
+    }
+  }
+
+  /** Open a created/edited vault note in Obsidian (falls back silently if deleted). */
+  private openEditedNote(path: string): void {
+    const clean = path.trim();
+    if (!clean) return;
+    const vaultAny = this.app.vault as unknown as {
+      getAbstractFileByPath?: (p: string) => unknown;
+    };
+    const file = vaultAny.getAbstractFileByPath?.(clean) ?? null;
+    if (!file) return;
+    const leaf = this.app.workspace.getLeaf(false);
+    void leaf.openFile(file as TFile);
+  }
+
+  /** Save an analytical report reply directly into a dated markdown note in the vault. */
+  private async saveAnalysisReportToNote(
+    reportText: string,
+    btn?: HTMLButtonElement,
+  ): Promise<void> {
+    try {
+      // Derive a clean filename from the first heading or recent user question.
+      const headingMatch = /^#{1,3}\s+(.+)$/m.exec(reportText);
+      const recentUser = [...this.messages].reverse().find((m) => m.role === "user")?.text ?? "";
+      const rawTopic = (headingMatch?.[1] || recentUser || "AI Анализ")
+        .replace(/https?:\/\/\S+/gi, "")
+        .replace(/[\\/:*?"<>|#^[\]]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 64) || "AI Анализ";
+      const stamp = new Date().toISOString().slice(0, 16).replace("T", " ").replace(/:/g, "-");
+      const baseName = `${rawTopic} — ${stamp}`;
+      const targetPath = normalizePath(`${baseName}.md`);
+      const file = await this.app.vault.create(targetPath, `${reportText.trim()}\n`);
+      new Notice(tRaw("ai.askQa.reportSavedToNote", { path: file.path }));
+      if (btn) {
+        btn.empty();
+        btn.createSpan({ text: `✓ ${file.basename.slice(0, 32)}` });
+        btn.disabled = true;
+      }
+    } catch (e) {
+      new Notice(errorMessage(e));
+    }
+  }
+
+  /** Render clickable edited-note chips, +N/−M diff stats, integrity warnings, and per-message Undo. */
+  private renderNoteEditsBlock(
+    col: HTMLElement,
+    msg: ChatMsg,
+    noteEdits: ReadonlyArray<ChatNoteEditMeta>,
+    hasUndo: boolean,
+  ): void {
+    const box = col.createDiv({ cls: "ai-ask-msg-edits" });
+    const anyUndone = noteEdits.length > 0 && noteEdits.every((e) => e.undone);
+    if (anyUndone) box.addClass("is-undone");
+
+    if (noteEdits.length > 0) {
+      const header = box.createDiv({ cls: "ai-ask-msg-edits-head" });
+      header.createSpan({
+        cls: "ai-ask-msg-edits-title",
+        text: `📝 ${tRaw("ai.askQa.noteEditsTitle")}`,
+      });
+      if (hasUndo && !anyUndone) {
+        const undoBtn = header.createEl("button", {
+          cls: "ai-sch-btn ai-sch-btn-ghost ai-ask-msg-edit-undo",
+          text: `↶ ${tRaw("ai.askQa.noteEditUndo")}`,
+          attr: { type: "button", title: tRaw("ai.askQa.noteEditUndo") },
+        });
+        undoBtn.addEventListener("click", () => {
+          void this.undoEditsForMsg(msg);
+        });
+      }
+
+      const list = box.createDiv({ cls: "ai-ask-msg-edits-list" });
+      const allWarnings: string[] = [];
+      for (const edit of noteEdits) {
+        const chip = list.createEl("button", {
+          cls: `ai-ask-note-edit-chip${edit.undone ? " is-undone" : ""}`,
+          attr: { type: "button", title: `${tRaw("ai.askQa.noteOpenHint")}: ${edit.path}` },
+        });
+        const icon = edit.action === "created" ? "＋" : edit.action === "appended" ? "↳" : "✎";
+        const baseName = edit.path.replace(/\.md$/i, "").split("/").pop() || edit.path;
+        chip.createSpan({ cls: "ai-ask-note-edit-icon", text: icon });
+        chip.createSpan({ cls: "ai-ask-note-edit-name", text: baseName });
+        const badge = formatDiffBadge(edit);
+        if (badge) {
+          chip.createSpan({
+            cls: "ai-ask-note-edit-diff",
+            text: badge,
+          });
+        }
+        chip.addEventListener("click", () => this.openEditedNote(edit.path));
+        if (edit.warnings?.length) allWarnings.push(...edit.warnings);
+      }
+
+      if (allWarnings.length > 0) {
+        const warnBox = box.createDiv({ cls: "ai-ask-edit-warnings" });
+        warnBox.createSpan({
+          cls: "ai-ask-edit-warnings-label",
+          text: `⚠ ${tRaw("ai.askQa.integrityWarn")}: `,
+        });
+        warnBox.createSpan({ text: allWarnings.slice(0, 4).join("; ") });
+      }
+    } else if (hasUndo && !anyUndone) {
+      const undoBtn = box.createEl("button", {
+        cls: "ai-sch-btn ai-sch-btn-ghost ai-ask-msg-edit-undo",
+        text: `↶ ${tRaw("ai.askQa.noteEditUndo")}`,
+        attr: { type: "button", title: tRaw("ai.askQa.noteEditUndo") },
+      });
+      undoBtn.addEventListener("click", () => {
+        void this.undoEditsForMsg(msg);
+      });
+    }
+  }
+
+  /** Render interactive Plan → Apply preview card for unapplied note edits. */
+  private renderPendingPlanCard(
+    col: HTMLElement,
+    msg: ChatMsg,
+    plan: ReadonlyArray<PendingNoteEdit>,
+  ): void {
+    const card = col.createDiv({ cls: "ai-ask-plan-card" });
+    const head = card.createDiv({ cls: "ai-ask-plan-head" });
+    head.createSpan({
+      cls: "ai-ask-plan-title",
+      text: `📋 ${tRaw("ai.askQa.planTitle")} (${plan.length})`,
+    });
+
+    const list = card.createDiv({ cls: "ai-ask-plan-list" });
+    for (const edit of plan) {
+      const item = list.createDiv({ cls: "ai-ask-plan-item" });
+      const row = item.createDiv({ cls: "ai-ask-plan-item-row" });
+      const nameBtn = row.createEl("button", {
+        cls: "ai-ask-note-edit-chip",
+        attr: { type: "button", title: `${tRaw("ai.askQa.noteOpenHint")}: ${edit.path}` },
+      });
+      const baseName = edit.path.replace(/\.md$/i, "").split("/").pop() || edit.path;
+      nameBtn.createSpan({ cls: "ai-ask-note-edit-name", text: baseName });
+      const badge = formatDiffBadge(edit);
+      if (badge) nameBtn.createSpan({ cls: "ai-ask-note-edit-diff", text: badge });
+      nameBtn.addEventListener("click", () => this.openEditedNote(edit.path));
+
+      if (edit.preview) {
+        item.createDiv({ cls: "ai-ask-plan-preview", text: edit.preview });
+      }
+      if (edit.warnings.length > 0) {
+        item.createDiv({
+          cls: "ai-ask-edit-warnings",
+          text: `⚠ ${tRaw("ai.askQa.integrityWarn")}: ${edit.warnings.slice(0, 3).join("; ")}`,
+        });
+      }
+    }
+
+    const actions = card.createDiv({ cls: "ai-ask-plan-actions" });
+    const applyBtn = actions.createEl("button", {
+      cls: "ai-sch-btn ai-sch-btn-primary ai-ask-plan-apply",
+      text: `✓ ${tRaw("ai.askQa.planApply")}`,
+      attr: { type: "button" },
+    });
+    applyBtn.addEventListener("click", () => {
+      void this.applyPendingPlanForMsg(msg);
+    });
+    const cancelBtn = actions.createEl("button", {
+      cls: "ai-sch-btn ai-sch-btn-ghost ai-ask-plan-cancel",
+      text: tRaw("ai.askQa.planCancel"),
+      attr: { type: "button" },
+    });
+    cancelBtn.addEventListener("click", () => {
+      this.cancelPendingPlanForMsg(msg);
+    });
+  }
+
+  private async applyPendingPlanForMsg(msg: ChatMsg): Promise<void> {
+    if (this.isRunning) return;
+    const plan = this.pendingPlansByMsg.get(msg);
+    if (!plan || plan.length === 0) return;
+    this.pendingPlansByMsg.delete(msg);
+
+    const res = await applyPendingNoteEdits(this.app, plan);
+    this.injectedNoteStamps.clear();
+    if (res.applied.length > 0) {
+      const existing = msg.noteEdits ?? [];
+      msg.noteEdits = [
+        ...existing,
+        ...res.applied.map((a) => ({
+          path: a.path,
+          action: a.action,
+          added: a.added,
+          removed: a.removed,
+          ...(a.warnings.length > 0 ? { warnings: a.warnings } : {}),
+        })),
+      ];
+      if (res.undo) {
+        const prevUndo = this.msgToolUndo.get(msg);
+        this.msgToolUndo.set(
+          msg,
+          prevUndo
+            ? async () => {
+                await res.undo?.();
+                await prevUndo();
+              }
+            : res.undo,
+        );
+        this.lastToolUndo = async () => {
+          await this.undoEditsForMsg(msg, false);
+        };
+        this.renderUndoButton();
+      }
+      new Notice(tRaw("ai.askQa.planApplied", { count: String(res.applied.length) }));
+    }
+    if (res.errors.length > 0) {
+      new Notice(res.errors.join("; "));
+    }
+    this.persistState();
+    this.renderMessages();
+  }
+
+  private cancelPendingPlanForMsg(msg: ChatMsg): void {
+    this.pendingPlansByMsg.delete(msg);
+    new Notice(tRaw("ai.askQa.planCancelled"));
+    this.renderMessages();
+  }
+
+  private async undoEditsForMsg(msg: ChatMsg, notify = true): Promise<void> {
+    const undoFn = this.msgToolUndo.get(msg);
+    this.msgToolUndo.delete(msg);
+    if (undoFn) {
+      await undoFn();
+      this.injectedNoteStamps.clear();
+    }
+    if (msg.noteEdits?.length) {
+      msg.noteEdits = msg.noteEdits.map((e) => ({ ...e, undone: true }));
+    }
+    if (notify) new Notice(tRaw("ai.askQa.noteEditUndone"));
+    this.persistState();
+    this.renderMessages();
   }
 
   /** Right-click menu for a whole message: copy / edit / regenerate / to note / rewrite. */
@@ -1986,10 +2514,16 @@ export class AiAskChat {
     for (const file of this.files) {
       try {
         const content = await this.app.vault.cachedRead(file);
-        const block = `### ${file.path}\n${content.slice(0, 4000)}\n`;
-        if (total + block.length > MAX_CONTEXT_CHARS) break;
-        parts.push(block);
-        total += block.length;
+        const res = formatAttachedNoteContext({
+          path: file.path,
+          content,
+          mtime: file.stat?.mtime,
+          alreadyInjected: this.injectedNoteStamps.get(file.path),
+        });
+        if (total + res.text.length > MAX_CONTEXT_CHARS) break;
+        parts.push(res.text);
+        total += res.text.length;
+        this.injectedNoteStamps.set(file.path, res.stamp);
       } catch {
         /* skip unreadable */
       }
@@ -2091,6 +2625,9 @@ export class AiAskChat {
       // Edit-in-place: keep earlier turns, replace the edited user message, drop the rest.
       const idx = Math.max(0, Math.min(this.pendingEditIndex, this.messages.length - 1));
       this.messages = this.messages.slice(0, idx);
+      this.injectedNoteStamps.clear();
+      this.msgToolUndo = new WeakMap();
+      this.pendingPlansByMsg = new WeakMap();
       this.messages.push({ role: "user", text: trimmed });
       this.pendingEditIndex = null;
     } else {
@@ -2111,8 +2648,11 @@ export class AiAskChat {
       ollamaEnabled?: boolean;
       ollamaUrl?: string;
       ollamaModel?: string;
+      userName?: string;
+      aiUseUserName?: boolean;
       userAbout?: string;
       aiTone?: string;
+      aiCreatorName?: string;
       aiChatTemperature?: number;
       aiChatTopP?: number;
       aiChatMaxTokens?: number;
@@ -2137,19 +2677,25 @@ export class AiAskChat {
     this.beginStream();
 
     try {
-      const context = await this.loadContext();
+      const toolsOn = opts.aiChatToolsEnabled !== false;
+      const allEnabledTools = toolsOn ? filterEnabledTools(opts.aiChatDisabledTools) : [];
+      const isPureCasual = !this.analystModeOn && isCasualChatMessage(text);
+
+      const context = isPureCasual ? "" : await this.loadContext();
       // Plain-text history is still needed for the web-search query context
       const history = this.messages
         .slice(0, -1)
         .map((m) => `${m.role === "user" ? this.userLabel : this.aiLabel}: ${m.text}`)
         .join("\n\n");
-      const webContext = await this.gatherWebContext(
-        text,
-        this.abort.signal,
-        context,
-        history,
-      );
-      const vaultContext = await this.gatherVaultContext(text, context);
+      const webContext = isPureCasual
+        ? ((this.lastWebOutcome = "off"), "")
+        : await this.gatherWebContext(
+            text,
+            this.abort.signal,
+            context,
+            history,
+          );
+      const vaultContext = isPureCasual ? "" : await this.gatherVaultContext(text, context);
 
       const blocks: string[] = [];
       if (context) blocks.push(`Note context:\n${context}`);
@@ -2158,56 +2704,275 @@ export class AiAskChat {
       blocks.push(text);
       const userContent = blocks.join("\n\n");
 
-      const toolsOn = opts.aiChatToolsEnabled !== false;
-      const enabledTools = toolsOn ? filterEnabledTools(opts.aiChatDisabledTools) : [];
+      const priorUserTexts = this.messages
+        .slice(0, -1)
+        .filter((m) => m.role === "user" && m.text.trim())
+        .map((m) => m.text);
+      const selected =
+        toolsOn && !isPureCasual
+          ? selectToolsForTurn({
+              userText: text,
+              priorUserTexts,
+              hasAttachedNotes: this.files.length > 0,
+              webSearchOn: this.webSearchOn,
+              vaultRetrieved: Boolean(vaultContext),
+              disabledTools: opts.aiChatDisabledTools,
+              analystMode: this.analystModeOn,
+            })
+          : { tools: [], narrowed: true, groups: [] };
+      const enabledTools = selected.tools;
+      const pluginManifest = (
+        this.app as unknown as {
+          plugins?: {
+            getPlugin?: (id: string) => {
+              manifest?: { name?: string; author?: string; authorUrl?: string };
+            } | null;
+          };
+        }
+      ).plugins?.getPlugin?.("worklife-calendar")?.manifest;
+      const useUserName = opts.aiUseUserName !== false;
       const systemPrompt = buildChatSystemPrompt({
         style: this.chatStyle,
         about: opts.userAbout,
         tone: opts.aiTone,
         extraPrompt: opts.aiChatSystemPrompt,
+        userName: useUserName ? opts.userName : undefined,
+        useUserName,
+        creatorName: opts.aiCreatorName || pluginManifest?.author,
+        creatorUrl: pluginManifest?.authorUrl,
+        pluginName: pluginManifest?.name,
         aiLabel: this.aiLabel,
         defaultAiLabel: tRaw("ai.askQa.ai"),
         toolsOn: enabledTools.length > 0,
         webSearchOn: this.webSearchOn,
+        planNoteEditsOn: this.planNoteEditsOn,
+        analystMode: this.analystModeOn,
         webOutcome: webContext ? "ok" : this.lastWebOutcome,
         vaultRetrieved: Boolean(vaultContext),
       });
 
-      // Prior turns travel as real role messages — flattening them into one user
-      // payload lost role semantics and degraded multi-turn answers.
+      // Prior turns travel as real role messages — including recent tool calls & results
+      // so follow-up messages ("работай бро", "собирай") retain what the agent already read/did.
       const chatMessages: AiChatMessage[] = [
         { role: "system", content: systemPrompt },
-        ...this.messages
-          .slice(0, -1)
-          .filter((m) => m.text.trim())
-          .map((m) => ({
-            role: m.role,
-            content: m.text.slice(0, MAX_MSG_CHARS),
-          })),
+        ...buildChatHistoryMessages(
+          this.messages.slice(0, -1).filter((m) => m.text.trim()),
+          { replayToolHistory: enabledTools.length > 0 },
+        ),
         { role: "user", content: userContent },
       ];
 
-      // Live "thinking" block above the streamed answer (plain divs; rAF-throttled).
+      // Live streaming layout inside the assistant bubble:
+      // [thinking block (optional)] → [compact live tool steps] → [streamed answer text / typing dots].
       let thinkBlock: HTMLElement | null = null;
       let thinkTextEl: HTMLElement | null = null;
+      let livePlanEl: HTMLElement | null = null;
       let answerEl: HTMLElement | null = null;
+      let currentPlanSteps: ChatPlanStep[] = [];
+      let expandedPlanStepId: string | null = null;
+      let userPickedPlanStep = false;
       let pendingThink = "";
       let thinkingText = "";
       let thinkRaf = 0;
-      const flushThink = () => {
-        thinkRaf = 0;
-        if (!thinkTextEl || !pendingThink) return;
-        thinkTextEl.appendText(pendingThink);
-        pendingThink = "";
+      let pendingAnswerText = "";
+      let lastRenderedStreamText = "";
+      let answerRaf = 0;
+      let liveLayoutReady = false;
+      const turnStartedAt = Date.now();
+      let currentAgentPhrase = tRaw("ai.askQa.agentConnecting");
+      let currentAgentStep = 0;
+      let hasToolRound = false;
+      const elapsedLabel = (): string => {
+        const sec = Math.floor((Date.now() - turnStartedAt) / 1000);
+        if (sec < 1) return "";
+        const shortUnit = get(locale) === "ru" ? "с" : "s";
+        return formatElapsedSeconds(sec, shortUnit);
+      };
+      const renderProgressInBubble = (phrase: string, stepNum = currentAgentStep) => {
+        currentAgentPhrase = phrase;
+        const target = answerEl && this.streamBodyEl?.contains(answerEl) ? answerEl : this.streamBodyEl;
+        if (!target) return;
+        const stepText =
+          stepNum > 0 ? tRaw("ai.askQa.agentStep", { n: String(stepNum) }) : "";
+        showAgentProgress(target, {
+          statusText: currentAgentPhrase,
+          stepText,
+          elapsedText: elapsedLabel(),
+        });
+      };
+      const timerId = window.setInterval(() => {
+        const target = answerEl && this.streamBodyEl?.contains(answerEl) ? answerEl : this.streamBodyEl;
+        if (target && target.querySelector(".ai-answer-progress")) {
+          updateAgentProgress(target, { elapsedText: elapsedLabel() });
+        }
+      }, 1000);
+
+      const liveToolSteps = new Map<
+        string,
+        { running: number; done: number; lastSummary: string; lastArgs?: Record<string, unknown>; planned?: boolean }
+      >();
+      const liveToolOrder: string[] = [];
+
+      const scheduleRaf = (fn: () => void): number => {
+        if (typeof window.requestAnimationFrame === "function") {
+          return window.requestAnimationFrame(fn);
+        }
+        fn();
+        return 0;
+      };
+      const cancelRaf = (id: number): void => {
+        if (id && typeof window.cancelAnimationFrame === "function") {
+          window.cancelAnimationFrame(id);
+        }
+      };
+      const scrollToBottom = () => {
         const el = this.messagesEl;
         if (el) el.scrollTop = el.scrollHeight;
       };
+      const ensureLiveLayout = (): HTMLElement | null => {
+        const body = this.streamBodyEl;
+        if (!body) return null;
+        if (!liveLayoutReady) {
+          liveLayoutReady = true;
+          body.addClass("has-thinking");
+          body.addClass("has-live-layout");
+          body.empty();
+        }
+        return body;
+      };
+      const ensureAnswerEl = (): HTMLElement | null => {
+        const body = ensureLiveLayout();
+        if (!body) return null;
+        if (!answerEl || !body.contains(answerEl)) {
+          const existingProgress = body.querySelector(".ai-answer-progress") as HTMLElement | null;
+          if (existingProgress) {
+            // First text delta arrived directly from beginStream(): wrap cleanly into answerEl without flicker.
+            body.empty();
+            answerEl = body.createDiv({ cls: "ai-ask-thinking-answer" });
+            answerEl.appendChild(existingProgress);
+          } else {
+            answerEl = body.createDiv({ cls: "ai-ask-thinking-answer" });
+          }
+        }
+        return answerEl;
+      };
+      const ensureLiveToolsInLayout = (): HTMLElement | null => {
+        const body = ensureLiveLayout();
+        if (!body) return null;
+        if (!this.liveToolsEl || !body.contains(this.liveToolsEl)) {
+          this.liveToolsEl = body.createDiv({ cls: "ai-ask-live-tools" });
+        }
+        // Keep deterministic order: thinkBlock → livePlanEl → liveToolsEl → answerEl.
+        if (answerEl && body.contains(answerEl)) {
+          body.insertBefore(this.liveToolsEl, answerEl);
+        } else {
+          body.appendChild(this.liveToolsEl);
+        }
+        return this.liveToolsEl;
+      };
+      const ensureLivePlanInLayout = (): HTMLElement | null => {
+        const body = ensureLiveLayout();
+        if (!body) return null;
+        if (!livePlanEl || !body.contains(livePlanEl)) {
+          livePlanEl = body.createDiv({ cls: "ai-ask-live-plan" });
+        }
+        // Insert below thinkBlock (if any) and above liveToolsEl / answerEl.
+        if (this.liveToolsEl && body.contains(this.liveToolsEl)) {
+          body.insertBefore(livePlanEl, this.liveToolsEl);
+        } else if (answerEl && body.contains(answerEl)) {
+          body.insertBefore(livePlanEl, answerEl);
+        } else {
+          body.appendChild(livePlanEl);
+        }
+        return livePlanEl;
+      };
+      const activeAutoPlanStepId = (): string | null => {
+        if (userPickedPlanStep) return expandedPlanStepId;
+        const inProg = currentPlanSteps.find((s) => s.status === "in_progress");
+        if (inProg) return inProg.id;
+        for (let i = currentPlanSteps.length - 1; i >= 0; i--) {
+          if (currentPlanSteps[i].status === "done") return currentPlanSteps[i].id;
+        }
+        return null;
+      };
+      const renderLivePlan = () => {
+        if (currentPlanSteps.length === 0) {
+          livePlanEl?.remove();
+          livePlanEl = null;
+          return;
+        }
+        const host = ensureLivePlanInLayout();
+        if (!host) return;
+        const effectiveExpandedId = activeAutoPlanStepId();
+        renderPlanStepsWidget(host, currentPlanSteps, {
+          expandedId: effectiveExpandedId,
+          onToggleStep: (stepId) => {
+            userPickedPlanStep = true;
+            expandedPlanStepId = effectiveExpandedId === stepId ? null : stepId;
+            renderLivePlan();
+          },
+        });
+        scrollToBottom();
+      };
+      const PLAN_NOTE_TOOLS = new Set(["create_note", "append_note", "edit_note", "replace_in_note"]);
+      const renderLiveTools = () => {
+        const host = ensureLiveToolsInLayout();
+        if (!host) return;
+        host.empty();
+        for (const name of liveToolOrder) {
+          const st = liveToolSteps.get(name);
+          if (!st) continue;
+          const isRunning = st.running > 0;
+          const total = st.running + st.done;
+          const isPlanned = Boolean(st.planned);
+          const row = host.createDiv({
+            cls: `ai-ask-live-tool ${isRunning ? "is-running" : "is-done"}${isPlanned ? " is-planned" : ""}`,
+            attr: { "data-tool": name },
+          });
+          row.createSpan({
+            cls: "ai-ask-live-tool-icon",
+            text: isRunning ? "…" : isPlanned ? "📋" : "✓",
+          });
+          const label = isPlanned ? `${name} (${tRaw("ai.askQa.planModeBtn").toLowerCase()})` : name;
+          row.createSpan({
+            cls: "ai-ask-live-tool-name",
+            text: total > 1 ? `${label} ×${total}` : label,
+          });
+          const statusText = isRunning ? "" : st.lastSummary.slice(0, 90);
+          if (statusText) {
+            row.createSpan({ cls: "ai-ask-live-tool-status", text: statusText });
+          }
+        }
+        scrollToBottom();
+      };
+
+      const flushThink = () => {
+        thinkRaf = 0;
+        if (!this.isRunning || !thinkTextEl || !pendingThink) return;
+        thinkTextEl.appendText(pendingThink);
+        pendingThink = "";
+        scrollToBottom();
+      };
+      const flushAnswer = () => {
+        answerRaf = 0;
+        if (!this.isRunning || !this.streamBodyEl) return;
+        const target = answerEl;
+        if (!target || !pendingAnswerText) return;
+        if (pendingAnswerText === lastRenderedStreamText && target.hasClass("is-streaming-text")) {
+          return;
+        }
+        lastRenderedStreamText = pendingAnswerText;
+        removeAgentProgress(target);
+        target.addClass("is-streaming-text");
+        renderStreamingMarkdown(target, pendingAnswerText);
+        // Answer text is visibly streaming in the bubble — keep bottom status bar clean.
+        this.setStatus("");
+        scrollToBottom();
+      };
       const ensureThinkBlock = () => {
         if (thinkBlock) return;
-        const body = this.streamBodyEl;
+        const body = ensureLiveLayout();
         if (!body) return;
-        body.addClass("has-thinking");
-        body.empty();
         thinkBlock = body.createDiv({ cls: "ai-ask-thinking" });
         const head = thinkBlock.createDiv({
           cls: "ai-ask-thinking-head",
@@ -2219,8 +2984,12 @@ export class AiAskChat {
             thinkBlock.toggleClass("is-collapsed", !thinkBlock.hasClass("is-collapsed"));
           }
         });
-        answerEl = body.createDiv({ cls: "ai-ask-thinking-answer" });
-        showTypingDots(answerEl);
+        // Keep thinking block above liveToolsEl and answerEl.
+        if (body.firstChild) body.insertBefore(thinkBlock, body.firstChild);
+        ensureAnswerEl();
+        if (answerEl && !answerEl.hasChildNodes()) {
+          renderProgressInBubble(tRaw("ai.askQa.agentThinking"));
+        }
       };
       const onReasoningDelta = (delta: string) => {
         // Toggle OFF hides reasoning completely — a backend that streams
@@ -2229,18 +2998,33 @@ export class AiAskChat {
         ensureThinkBlock();
         pendingThink += delta;
         thinkingText += delta;
-        if (!thinkRaf) thinkRaf = window.requestAnimationFrame(flushThink);
+        if (!answerEl?.hasClass("is-streaming-text")) {
+          renderProgressInBubble(tRaw("ai.askQa.agentThinking"));
+        }
+        if (!thinkRaf) thinkRaf = scheduleRaf(flushThink);
       };
-      const onAnswerStart = () => {
+      const onAnswerDelta = (_delta: string, full: string) => {
         if (thinkRaf) {
-          window.cancelAnimationFrame(thinkRaf);
+          cancelRaf(thinkRaf);
           thinkRaf = 0;
           flushThink();
         }
         if (thinkBlock && !thinkBlock.hasClass("is-collapsed")) {
           thinkBlock.addClass("is-collapsed");
-          if (answerEl) showTypingDots(answerEl);
         }
+        const target = ensureAnswerEl();
+        if (!full.trim()) {
+          renderProgressInBubble(
+            hasToolRound ? tRaw("ai.askQa.agentProcessingTools") : tRaw("ai.askQa.agentWaiting"),
+          );
+          return;
+        }
+        if (target) {
+          removeAgentProgress(target);
+          target.removeClass("ai-answer-progress-host");
+        }
+        pendingAnswerText = full;
+        if (!answerRaf) answerRaf = scheduleRaf(flushAnswer);
       };
 
       const temperature =
@@ -2254,54 +3038,169 @@ export class AiAskChat {
       const conn = resolveAiConnection(opts);
       const model = resolveModel("reason", opts);
 
-      const agent = await runChatAgent({
-        app: this.app,
-        conn,
-        model,
-        messages: chatMessages,
-        toolsOn: enabledTools.length > 0,
-        tools: enabledTools,
-        signal: this.abort.signal,
-        temperature,
-        topP,
-        maxTokens,
-        contextSize: opts.ollamaContextSize || undefined,
-        think: this.thinkingOn,
-        onReasoning: onReasoningDelta,
-        onDelta: onAnswerStart,
-        onProgress: (stage) => {
-          if (stage === "streaming" && this.thinkingOn) ensureThinkBlock();
-        },
-        onToolStart: (name) => {
-          this.setStatus(tRaw("ai.askQa.toolRunning", { name }), "busy");
-          this.appendLiveTool(name, "running");
-        },
-        onToolEnd: (name, summary) => {
-          this.updateLiveTool(name, summary);
-        },
-        onToolRunning: (name) => {
-          this.setStatus(tRaw("ai.askQa.toolRunning", { name }), "busy");
-        },
-      });
+      let agent: Awaited<ReturnType<typeof runChatAgent>>;
+      try {
+        agent = await runChatAgent({
+          app: this.app,
+          conn,
+          model,
+          messages: chatMessages,
+          toolsOn: enabledTools.length > 0,
+          tools: enabledTools,
+          allEnabledTools,
+          dryRunNoteEdits: this.planNoteEditsOn,
+          signal: this.abort.signal,
+          temperature,
+          topP,
+          maxTokens,
+          contextSize: opts.ollamaContextSize || undefined,
+          think: this.thinkingOn,
+          onReasoning: onReasoningDelta,
+          onDelta: onAnswerDelta,
+          onProgress: (stage) => {
+            if (stage === "connecting") {
+              renderProgressInBubble(tRaw("ai.askQa.agentConnecting"));
+            } else if (stage === "streaming") {
+              if (this.thinkingOn) ensureThinkBlock();
+              if (!answerEl?.hasClass("is-streaming-text")) {
+                const phrase = hasToolRound
+                  ? tRaw("ai.askQa.agentProcessingTools")
+                  : this.thinkingOn
+                    ? tRaw("ai.askQa.agentThinking")
+                    : tRaw("ai.askQa.agentWaiting");
+                renderProgressInBubble(phrase);
+              }
+            }
+          },
+          onToolStart: (name, args) => {
+            hasToolRound = true;
+            currentAgentStep += 1;
+            const isPlannedTool = this.planNoteEditsOn && PLAN_NOTE_TOOLS.has(name);
+            const toolPhrase = describeAgentToolStatus(name, args, { planMode: this.planNoteEditsOn });
+            if (!answerEl?.hasClass("is-streaming-text")) {
+              this.setStatus(toolPhrase, "busy");
+            }
+            cancelRaf(answerRaf);
+            answerRaf = 0;
+            pendingAnswerText = "";
+            lastRenderedStreamText = "";
+            const target = ensureAnswerEl();
+            if (target) {
+              target.empty();
+              target.removeClass("is-streaming-text");
+            }
+            if (!liveToolSteps.has(name)) liveToolOrder.push(name);
+            const cur = liveToolSteps.get(name) ?? { running: 0, done: 0, lastSummary: "" };
+            cur.running += 1;
+            cur.lastArgs = args;
+            if (isPlannedTool) cur.planned = true;
+            liveToolSteps.set(name, cur);
+            renderLiveTools();
+            renderProgressInBubble(toolPhrase, currentAgentStep);
+          },
+          onToolEnd: (name, summary) => {
+            const cur = liveToolSteps.get(name) ?? { running: 0, done: 0, lastSummary: "" };
+            cur.running = Math.max(0, cur.running - 1);
+            cur.done += 1;
+            cur.lastSummary = summary;
+            liveToolSteps.set(name, cur);
+            renderLiveTools();
+            const nextRunning = liveToolOrder.find((n) => (liveToolSteps.get(n)?.running ?? 0) > 0);
+            if (nextRunning) {
+              const nextSt = liveToolSteps.get(nextRunning);
+              renderProgressInBubble(
+                describeAgentToolStatus(nextRunning, nextSt?.lastArgs, { planMode: this.planNoteEditsOn }),
+                currentAgentStep,
+              );
+            } else if (!answerEl?.hasClass("is-streaming-text")) {
+              renderProgressInBubble(tRaw("ai.askQa.agentProcessingTools"), currentAgentStep);
+            }
+          },
+          onToolRunning: (name, args) => {
+            if (!answerEl?.hasClass("is-streaming-text")) {
+              this.setStatus(
+                describeAgentToolStatus(name, args, { planMode: this.planNoteEditsOn }),
+                "busy",
+              );
+            }
+          },
+          onPlanUpdate: (steps) => {
+            currentPlanSteps = steps;
+            if (expandedPlanStepId && !steps.some((s) => s.id === expandedPlanStepId)) {
+              expandedPlanStepId = null;
+            }
+            renderLivePlan();
+          },
+        });
+      } finally {
+        window.clearInterval(timerId);
+        cancelRaf(answerRaf);
+        answerRaf = 0;
+        cancelRaf(thinkRaf);
+        thinkRaf = 0;
+      }
 
-      this.lastToolUndo = agent.undo ?? null;
-      if (agent.undo) this.renderUndoButton();
-
-      this.messages.push({
+      const persistedPlanSteps = agent.planSteps?.length
+        ? agent.planSteps.map((s) => ({
+            id: s.id,
+            title: s.title,
+            status: s.status,
+            ...(s.action ? { action: s.action } : {}),
+            ...(s.result ? { result: s.result } : {}),
+            ...(s.detail && s.detail !== s.action ? { detail: s.detail } : {}),
+            ...(s.tools?.length ? { tools: s.tools } : {}),
+          }))
+        : undefined;
+      const noteEditsMeta = buildNoteEditMetas(agent.noteEdits);
+      const assistantMsg: ChatMsg = {
         role: "assistant",
         text: agent.text.trim(),
         thinking: thinkingText.trim() || undefined,
-        tools: agent.tools.length > 0 ? agent.tools : undefined,
+        ...(agent.reasoningContent
+          ? { reasoning_content: agent.reasoningContent.slice(0, 800) }
+          : {}),
+        tools: agent.tools.filter((t) => t !== "enable_tools").length > 0
+          ? agent.tools.filter((t) => t !== "enable_tools")
+          : undefined,
         toolResults: agent.toolResults.length > 0 ? agent.toolResults : undefined,
+        ...(agent.toolTrace?.length ? { toolTrace: agent.toolTrace } : {}),
+        ...(persistedPlanSteps?.length ? { planSteps: persistedPlanSteps } : {}),
+        ...(noteEditsMeta?.length ? { noteEdits: noteEditsMeta } : {}),
         usage:
           agent.usage.totalTokens > 0 ||
           agent.usage.promptTokens > 0 ||
           agent.usage.completionTokens > 0
             ? agent.usage
             : undefined,
-      });
+      };
+      this.messages.push(assistantMsg);
+
+      if (agent.undo) {
+        this.msgToolUndo.set(assistantMsg, agent.undo);
+        this.lastToolUndo = async () => {
+          await this.undoEditsForMsg(assistantMsg, false);
+        };
+        this.renderUndoButton();
+      } else {
+        this.lastToolUndo = null;
+        this.renderUndoButton();
+      }
+      if (agent.pendingEdits?.length) {
+        this.pendingPlansByMsg.set(assistantMsg, agent.pendingEdits);
+      }
+
+      // If any live write tool modified a note during this turn, force the next turn
+      // to re-read attached note content in full so the model never sees stale text.
+      if (
+        !this.planNoteEditsOn &&
+        (agent.tools.some((name) => HISTORY_WRITE_TOOLS.has(name)) ||
+          agent.toolTrace?.some((t) => HISTORY_WRITE_TOOLS.has(t.name)))
+      ) {
+        this.injectedNoteStamps.clear();
+      }
       this.persistState();
       this.streamBodyEl = null;
+      this.liveToolsEl = null;
       this.renderMessages();
       this.renderTokenCounter();
       this.mountSourceList();
@@ -2312,12 +3211,14 @@ export class AiAskChat {
       if ((e as Error)?.name === "AbortError" || this.abort?.signal.aborted) {
         this.setStatus("");
         this.streamBodyEl = null;
+        this.liveToolsEl = null;
         this.renderMessages();
       } else {
         const msg = errorMessage(e);
         this.setStatus(tRaw("ai.error", { error: msg }), "error");
         new Notice(tRaw("ai.error", { error: msg }));
         this.streamBodyEl = null;
+        this.liveToolsEl = null;
         this.renderMessages();
       }
     } finally {
@@ -2325,60 +3226,12 @@ export class AiAskChat {
       this.isRunning = false;
       this.abort = null;
       this.root.removeClass("scanning", "generating");
+      if (this.statusEl?.hasClass("busy")) {
+        this.setStatus("");
+      }
       this.setSendRunning(false);
       this.inputEl?.focus();
     }
-  }
-
-  /** Live tool-call activity block inside the streaming bubble. */
-  private ensureLiveToolsEl(): HTMLElement | null {
-    const body = this.streamBodyEl;
-    if (!body) return null;
-    if (this.liveToolsEl && body.contains(this.liveToolsEl)) return this.liveToolsEl;
-    this.liveToolsEl = body.createDiv({ cls: "ai-ask-live-tools" });
-    return this.liveToolsEl;
-  }
-
-  private appendLiveTool(name: string, state: "running" | "done"): void {
-    const host = this.ensureLiveToolsEl();
-    if (!host) return;
-    const row = host.createDiv({
-      cls: `ai-ask-live-tool is-${state}`,
-      attr: { "data-tool": name },
-    });
-    row.createSpan({ cls: "ai-ask-live-tool-icon", text: state === "done" ? "✓" : "…" });
-    row.createSpan({ cls: "ai-ask-live-tool-name", text: name });
-    row.createSpan({ cls: "ai-ask-live-tool-status", text: "" });
-    const el = this.messagesEl;
-    if (el) el.scrollTop = el.scrollHeight;
-  }
-
-  private updateLiveTool(name: string, summary: string): void {
-    const host = this.liveToolsEl;
-    if (!host) {
-      this.appendLiveTool(name, "done");
-      return;
-    }
-    const rows = host.querySelectorAll(".ai-ask-live-tool");
-    let row: HTMLElement | null = null;
-    for (const r of Array.from(rows)) {
-      if ((r as HTMLElement).getAttribute("data-tool") === name) {
-        row = r as HTMLElement;
-        break;
-      }
-    }
-    if (row) {
-      row.classList.remove("is-running");
-      row.classList.add("is-done");
-      const icon = row.querySelector(".ai-ask-live-tool-icon");
-      if (icon) icon.textContent = "✓";
-      const status = row.querySelector(".ai-ask-live-tool-status");
-      if (status) status.textContent = summary;
-    } else {
-      this.appendLiveTool(name, "done");
-    }
-    const el = this.messagesEl;
-    if (el) el.scrollTop = el.scrollHeight;
   }
 
   /** Show clickable sources used for the last answer (when web search was on). */
@@ -2426,6 +3279,65 @@ export function mergeContextFiles(
   return [...pinned, ...rest].slice(0, MAX_FILES);
 }
 
+/** Strip in-memory undo closures from agent note edits for persistence on ChatMsg. */
+export function buildNoteEditMetas(
+  edits: ReadonlyArray<{ path: string; action: "created" | "edited" | "appended"; added: number; removed: number; warnings?: string[] }> | undefined,
+): ChatNoteEditMeta[] | undefined {
+  if (!edits || edits.length === 0) return undefined;
+  return edits.map((e) => ({
+    path: e.path,
+    action: e.action,
+    added: e.added,
+    removed: e.removed,
+    ...(e.warnings?.length ? { warnings: e.warnings } : {}),
+  }));
+}
+
+export interface InjectedNoteStamp {
+  mtime: number;
+  length: number;
+}
+
+/**
+ * Format an attached note for injection into the current turn. When the exact
+ * same note (same mtime + length) was already sent earlier in this active chat,
+ * return a 1-line pointer instead of re-sending up to 20KB on every follow-up.
+ */
+export function formatAttachedNoteContext(opts: {
+  path: string;
+  content: string;
+  mtime?: number;
+  alreadyInjected?: InjectedNoteStamp;
+  maxNoteChars?: number;
+}): { text: string; skippedUnchanged: boolean; stamp: InjectedNoteStamp } {
+  const maxNoteChars = opts.maxNoteChars ?? MAX_CONTEXT_NOTE_CHARS;
+  const mtime = typeof opts.mtime === "number" ? opts.mtime : 0;
+  const stamp: InjectedNoteStamp = { mtime, length: opts.content.length };
+
+  if (
+    opts.alreadyInjected &&
+    stamp.length > 0 &&
+    opts.alreadyInjected.length === stamp.length &&
+    opts.alreadyInjected.mtime === stamp.mtime
+  ) {
+    return {
+      text: `### ${opts.path} (unchanged — full content was already provided earlier in this conversation; call read_note if you need to re-check lines)\n`,
+      skippedUnchanged: true,
+      stamp,
+    };
+  }
+
+  const truncatedNote =
+    opts.content.length > maxNoteChars
+      ? `${opts.content.slice(0, maxNoteChars)}\n…[Note truncated to first ${maxNoteChars} of ${opts.content.length} chars — call read_note with offset/startLine/heading to read the rest.]`
+      : opts.content;
+  return {
+    text: `### ${opts.path}\n${truncatedNote}\n`,
+    skippedUnchanged: false,
+    stamp,
+  };
+}
+
 function fmtStamp(): string {
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
@@ -2436,6 +3348,838 @@ function resolveActiveFiles(app: App): TFile[] {
   const file = md?.file;
   if (file instanceof TFileClass) return [file];
   return [];
+}
+
+const HISTORY_WRITE_TOOLS = new Set([
+  "create_note",
+  "append_note",
+  "edit_note",
+  "replace_in_note",
+  "set_frontmatter",
+  "delete_note",
+  "rename_move_note",
+  "create_task",
+  "update_task",
+  "delete_task",
+  "complete_task",
+  "analyze_sources",
+]);
+
+const AI_TASK_MUTATION_TOOLS = new Set([
+  "create_task",
+  "extract_tasks",
+  "create_workout_plan",
+  "update_task",
+]);
+
+const ANALYSTICAL_TOOLS = new Set(["analyze_sources", "analyze_data"]);
+
+const HISTORY_WEB_TOOLS = new Set(["fetch_page", "fetch_pages", "follow_links", "web_search", "analyze_data"]);
+
+/** Collapse repeated tool names into compact counts: `read_note ×4, fetch_pages ×3`. */
+export function formatToolNamesSummary(tools: ReadonlyArray<string>): string {
+  const counts = new Map<string, number>();
+  const order: string[] = [];
+  for (const raw of tools) {
+    const name = raw.trim();
+    if (!name) continue;
+    if (!counts.has(name)) order.push(name);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return order
+    .map((name) => {
+      const n = counts.get(name) ?? 1;
+      return n > 1 ? `${name} ×${n}` : name;
+    })
+    .join(", ");
+}
+
+/**
+ * Select a compact subset of a turn's toolTrace for replay into follow-up turns:
+ * prioritizes write actions & note reads over bulk web fetches, and enforces a
+ * tight total character budget so history never explodes token usage.
+ */
+function selectCompactToolTrace(
+  trace: NonNullable<ChatMsg["toolTrace"]>,
+  maxCalls: number,
+  maxTotalChars: number,
+): Array<{ id: string; name: string; args: Record<string, unknown>; output: string }> {
+  const selected: Array<{ entry: NonNullable<ChatMsg["toolTrace"]>[number]; origIdx: number; cap: number; prio: number }> = [];
+  let webCount = 0;
+
+  for (let idx = 0; idx < trace.length; idx++) {
+    const entry = trace[idx];
+    if (HISTORY_WRITE_TOOLS.has(entry.name)) {
+      selected.push({ entry, origIdx: idx, cap: 600, prio: 0 });
+    } else if (HISTORY_WEB_TOOLS.has(entry.name)) {
+      webCount += 1;
+      if (webCount <= 3) {
+        selected.push({ entry, origIdx: idx, cap: 450, prio: 2 });
+      }
+    } else {
+      selected.push({ entry, origIdx: idx, cap: 900, prio: 1 });
+    }
+  }
+
+  // Keep highest-priority (writes & note reads first), then restore chronological order.
+  selected.sort((a, b) => a.prio - b.prio || b.origIdx - a.origIdx);
+  const picked = selected.slice(0, maxCalls).sort((a, b) => a.origIdx - b.origIdx);
+
+  let budget = maxTotalChars;
+  const out: Array<{ id: string; name: string; args: Record<string, unknown>; output: string }> = [];
+  for (let i = 0; i < picked.length; i++) {
+    const { entry, cap } = picked[i];
+    const limit = Math.min(cap, Math.max(120, budget));
+    const output = (entry.output || "").slice(0, limit);
+    budget = Math.max(0, budget - output.length);
+    out.push({
+      id: entry.id || `hist_call_${i}`,
+      name: entry.name,
+      args: entry.args ?? {},
+      output,
+    });
+  }
+  return out;
+}
+
+/**
+ * Reconstruct prior conversation turns as provider messages, replaying compact structured
+ * tool_calls + role:"tool" outputs for the most recent assistant tool turns so
+ * follow-up prompts retain note paths and edits without exploding token counts.
+ */
+export function buildChatHistoryMessages(
+  priorMessages: ReadonlyArray<ChatMsg>,
+  opts: {
+    replayToolHistory: boolean;
+    maxRecentToolTurns?: number;
+    maxCallsPerTurn?: number;
+    maxTotalToolChars?: number;
+  },
+): AiChatMessage[] {
+  const maxRecent = Math.max(0, opts.maxRecentToolTurns ?? 2);
+  const maxCalls = Math.max(1, opts.maxCallsPerTurn ?? 6);
+  const maxTotalToolChars = Math.max(400, opts.maxTotalToolChars ?? 5500);
+
+  const toolTurnIndices: number[] = [];
+  if (opts.replayToolHistory) {
+    for (let i = 0; i < priorMessages.length; i++) {
+      const m = priorMessages[i];
+      if (m.role === "assistant" && m.toolTrace?.length) {
+        toolTurnIndices.push(i);
+      }
+    }
+  }
+  const recentToolIndices = new Set(toolTurnIndices.slice(-maxRecent));
+  let remainingToolBudget = maxTotalToolChars;
+  const out: AiChatMessage[] = [];
+
+  for (let i = 0; i < priorMessages.length; i++) {
+    const m = priorMessages[i];
+    if (m.role === "user") {
+      out.push({ role: "user", content: m.text.slice(0, MAX_MSG_CHARS) });
+      continue;
+    }
+
+    const effectiveAssistantText =
+      m.text.trim() ||
+      (m.tools?.length ? `[Выполнены инструменты: ${formatToolNamesSummary(m.tools)}]` : "");
+
+    if (opts.replayToolHistory && m.toolTrace?.length && recentToolIndices.has(i) && remainingToolBudget > 200) {
+      const compactSlice = selectCompactToolTrace(
+        m.toolTrace,
+        maxCalls,
+        Math.min(remainingToolBudget, Math.floor(maxTotalToolChars / Math.max(1, maxRecent))),
+      );
+      const calls = compactSlice.map((entry, idx) => ({
+        id: `${entry.id}_${i}_${idx}`,
+        name: entry.name,
+        args: entry.args,
+      }));
+      const compactReasoning =
+        m.reasoning_content !== undefined ? m.reasoning_content.slice(0, 600) : undefined;
+      out.push({
+        role: "assistant",
+        content: "",
+        ...(compactReasoning !== undefined ? { reasoning_content: compactReasoning } : {}),
+        tool_calls: calls,
+      });
+      for (let j = 0; j < compactSlice.length; j++) {
+        remainingToolBudget = Math.max(0, remainingToolBudget - compactSlice[j].output.length);
+        out.push({
+          role: "tool",
+          tool_call_id: calls[j].id,
+          name: calls[j].name,
+          content: compactSlice[j].output,
+        });
+      }
+      out.push({
+        role: "assistant",
+        content: effectiveAssistantText.slice(0, MAX_MSG_CHARS),
+        ...(compactReasoning !== undefined ? { reasoning_content: compactReasoning } : {}),
+      });
+      continue;
+    }
+
+    const textContent = effectiveAssistantText.slice(0, MAX_MSG_CHARS);
+    const contentWithOldTools =
+      m.toolResults?.length && !recentToolIndices.has(i)
+        ? `${textContent}\n[Earlier tool summary: ${m.toolResults.slice(-6).join(" | ").slice(0, 600)}]`
+        : textContent;
+    out.push({
+      role: "assistant",
+      content: contentWithOldTools,
+      ...(opts.replayToolHistory && m.reasoning_content !== undefined
+        ? { reasoning_content: m.reasoning_content.slice(0, 600) }
+        : {}),
+    });
+  }
+
+  return out;
+}
+
+function clipTarget(raw: string, maxLen = 34): string {
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function noteTargetFromArgs(args?: Record<string, unknown>): string {
+  if (!args) return "";
+  const raw =
+    (typeof args.path === "string" && args.path) ||
+    (typeof args.title === "string" && args.title) ||
+    "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const base = trimmed.replace(/\.md$/i, "").split("/").pop() || trimmed;
+  return clipTarget(base);
+}
+
+function stringArg(v: unknown, maxLen = 34): string {
+  return typeof v === "string" ? clipTarget(v, maxLen) : "";
+}
+
+function urlHostLabel(raw: string): string {
+  try {
+    const u = new URL(raw.trim());
+    const host = u.hostname.replace(/^www\./i, "");
+    const lastSeg = decodeURIComponent(u.pathname.split("/").filter(Boolean).pop() || "")
+      .replace(/_/g, " ")
+      .trim();
+    if (lastSeg && lastSeg.length <= 24) {
+      return clipTarget(`${host}/${lastSeg}`, 34);
+    }
+    return clipTarget(host, 30);
+  } catch {
+    return clipTarget(raw.trim(), 32);
+  }
+}
+
+/** Human-readable localized status phrase for a tool currently running in the agent loop. */
+export function describeAgentToolStatus(
+  name: string,
+  args?: Record<string, unknown>,
+  opts?: { planMode?: boolean },
+): string {
+  const noteTarget = noteTargetFromArgs(args);
+  const planMode = Boolean(opts?.planMode);
+
+  if (planMode) {
+    if (name === "create_note") {
+      return noteTarget
+        ? tRaw("ai.askQa.agentPlanCreateTarget", { target: noteTarget })
+        : tRaw("ai.askQa.agentPlanGeneric");
+    }
+    if (name === "append_note" || name === "edit_note" || name === "replace_in_note") {
+      return noteTarget
+        ? tRaw("ai.askQa.agentPlanEditTarget", { target: noteTarget })
+        : tRaw("ai.askQa.agentPlanGeneric");
+    }
+  }
+
+  switch (name) {
+    case "search_notes": {
+      const q = stringArg(args?.query);
+      return q
+        ? tRaw("ai.askQa.agentToolSearchNotesTarget", { target: q })
+        : tRaw("ai.askQa.agentToolSearchNotes");
+    }
+    case "list_folder": {
+      const folder = stringArg(args?.folder || args?.path);
+      return folder
+        ? tRaw("ai.askQa.agentToolFolderTarget", { target: folder })
+        : tRaw("ai.askQa.agentToolSearchNotes");
+    }
+    case "list_tags":
+    case "vault_stats":
+      return tRaw("ai.askQa.agentToolSearchNotes");
+    case "read_note":
+    case "get_outline":
+    case "get_links":
+      return noteTarget
+        ? tRaw("ai.askQa.agentToolReadNoteTarget", { target: noteTarget })
+        : tRaw("ai.askQa.agentToolReadNote");
+    case "get_active_note":
+      return tRaw("ai.askQa.agentToolReadNote");
+    case "search_content": {
+      const q = stringArg(args?.query);
+      return q
+        ? tRaw("ai.askQa.agentToolSearchContentTarget", { target: q })
+        : tRaw("ai.askQa.agentToolSearchContent");
+    }
+    case "create_note":
+      return noteTarget
+        ? tRaw("ai.askQa.agentToolCreateNoteTarget", { target: noteTarget })
+        : tRaw("ai.askQa.agentToolCreateNote");
+    case "edit_note":
+      return noteTarget
+        ? tRaw("ai.askQa.agentToolEditNoteTarget", { target: noteTarget })
+        : tRaw("ai.askQa.agentToolEditNote");
+    case "replace_in_note":
+      return noteTarget
+        ? tRaw("ai.askQa.agentToolReplaceInNoteTarget", { target: noteTarget })
+        : tRaw("ai.askQa.agentToolReplaceInNote");
+    case "append_note":
+    case "daily_note":
+    case "set_frontmatter":
+    case "rename_move_note":
+    case "delete_note":
+      return noteTarget
+        ? tRaw("ai.askQa.agentToolAppendNoteTarget", { target: noteTarget })
+        : tRaw("ai.askQa.agentToolAppendNote");
+    case "web_search": {
+      const q = stringArg(args?.query);
+      return q
+        ? tRaw("ai.askQa.agentToolWebSearchTarget", { target: q })
+        : tRaw("ai.askQa.agentToolWebSearch");
+    }
+    case "fetch_page": {
+      const u = typeof args?.url === "string" ? urlHostLabel(args.url) : "";
+      return u
+        ? tRaw("ai.askQa.agentToolFetchPageTarget", { target: u })
+        : tRaw("ai.askQa.agentToolFetchPage");
+    }
+    case "fetch_pages": {
+      const urls = Array.isArray(args?.urls) ? args.urls.filter((x): x is string => typeof x === "string" && !!x.trim()) : [];
+      if (urls.length > 0) {
+        const host = urlHostLabel(urls[0]).split("/")[0];
+        return tRaw("ai.askQa.agentToolFetchPagesCount", { count: String(urls.length), target: host });
+      }
+      return tRaw("ai.askQa.agentToolFetchPages");
+    }
+    case "follow_links": {
+      const u = typeof args?.url === "string" ? urlHostLabel(args.url) : "";
+      return u
+        ? tRaw("ai.askQa.agentToolFollowLinksTarget", { target: u })
+        : tRaw("ai.askQa.agentToolFollowLinks");
+    }
+    case "analyze_sources":
+      return tRaw("ai.askQa.agentToolAnalyze");
+    case "analyze_data":
+      return tRaw("ai.askQa.agentToolAnalyzeData");
+    case "web_research": {
+      const items = Array.isArray(args?.items) ? args.items.filter(Boolean) : [];
+      if (items.length > 0) {
+        return tRaw("ai.askQa.agentToolWebResearchItems", { count: String(items.length) });
+      }
+      const task = stringArg(args?.task, 30);
+      return task
+        ? tRaw("ai.askQa.agentToolWebResearchTarget", { target: task })
+        : tRaw("ai.askQa.agentToolWebResearch");
+    }
+    case "create_task":
+    case "update_task":
+    case "complete_task":
+    case "delete_task":
+    case "log_time": {
+      const t = stringArg(args?.title || args?.taskId);
+      return t
+        ? tRaw("ai.askQa.agentToolTaskTarget", { target: t })
+        : tRaw("ai.askQa.agentToolTasks");
+    }
+    case "list_tasks":
+    case "manage_checklist":
+    case "generate_subtasks":
+    case "extract_tasks":
+      return tRaw("ai.askQa.agentToolTasks");
+    case "manage_events": {
+      const t = stringArg(args?.title);
+      return t
+        ? tRaw("ai.askQa.agentToolEventTarget", { target: t })
+        : tRaw("ai.askQa.agentToolSchedule");
+    }
+    case "get_day_load":
+    case "list_projects":
+    case "search_kanban":
+      return tRaw("ai.askQa.agentToolSchedule");
+    case "create_workout_plan":
+      return tRaw("ai.askQa.agentToolWorkout");
+    case "enable_tools":
+      return tRaw("ai.askQa.agentToolEnable");
+    default:
+      return tRaw("ai.askQa.agentToolGeneric", { name });
+  }
+}
+
+export interface ToolActivityDisplayItem {
+  icon: string;
+  text: string;
+  title?: string;
+  kind: "read" | "write" | "web" | "error" | "info";
+  count?: number;
+}
+
+/** Group repeated tool names preserving first-seen order. */
+export function groupToolNameCounts(
+  tools: ReadonlyArray<string>,
+): Array<{ name: string; count: number }> {
+  const counts = new Map<string, number>();
+  const order: string[] = [];
+  for (const raw of tools) {
+    const name = raw.trim();
+    if (!name) continue;
+    if (!counts.has(name)) order.push(name);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return order.map((name) => ({ name, count: counts.get(name) ?? 1 }));
+}
+
+function shortenNotePathLabel(rawPath: string): string {
+  const clean = rawPath.replace(/^\/+/, "").trim();
+  const noExt = clean.replace(/\.md$/i, "");
+  const parts = noExt.split("/").filter(Boolean);
+  if (parts.length <= 2) return noExt;
+  return `…/${parts.slice(-2).join("/")}`;
+}
+
+/**
+ * Normalize raw tool call names & result lines into a clean, deduplicated, grouped
+ * activity list suitable for the collapsible tools accordion (works for both new and
+ * previously persisted messages).
+ */
+export function buildToolActivitySummary(
+  tools: ReadonlyArray<string>,
+  toolResults?: ReadonlyArray<string>,
+): ToolActivityDisplayItem[] {
+  const results = toolResults ?? [];
+  const entries: Array<{ name: string; raw: string }> = [];
+  if (results.length > 0) {
+    for (let i = 0; i < results.length; i++) {
+      entries.push({ name: (tools[i] || "tool").trim(), raw: (results[i] || "").trim() });
+    }
+  } else {
+    return groupToolNameCounts(tools).map(({ name, count }) => ({
+      icon: toolKindIcon(name),
+      text: name,
+      kind: toolKindOf(name),
+      ...(count > 1 ? { count } : {}),
+    }));
+  }
+
+  const ordered: ToolActivityDisplayItem[] = [];
+  const readNotes = new Map<string, ToolActivityDisplayItem>();
+  const editNotes = new Map<string, ToolActivityDisplayItem>();
+  const generic = new Map<string, ToolActivityDisplayItem>();
+  let legacyFetchPagesCount = 0;
+  let legacyFetchPagesCalls = 0;
+  let legacyWebResearchCalls = 0;
+
+  const pushGeneric = (icon: string, text: string, kind: ToolActivityDisplayItem["kind"], title?: string) => {
+    const key = `${kind}::${text}`;
+    const existing = generic.get(key);
+    if (existing) {
+      existing.count = (existing.count ?? 1) + 1;
+      return;
+    }
+    const item: ToolActivityDisplayItem = { icon, text, kind, ...(title ? { title } : {}) };
+    generic.set(key, item);
+    ordered.push(item);
+  };
+
+  for (const { name, raw } of entries) {
+    const clean = raw.replace(/^#+\s*/, "").trim();
+
+    if (!clean) {
+      pushGeneric(toolKindIcon(name), name, toolKindOf(name));
+      continue;
+    }
+
+    if (/^Error\b/i.test(clean)) {
+      pushGeneric("⚠", clean.slice(0, 140), "error", clean);
+      continue;
+    }
+
+    if (name === "read_note" || name === "get_outline" || name === "get_links" || name === "get_active_note") {
+      // Handle both new (`Read Воин (L1–150)`) and legacy (`📚 .../⚔️ Воин.md (lines 1–150 of 150, ...)`).
+      const legacyMatch = /^(.*?\.md)\s*(?:\(([^)]+)\))?$/i.exec(clean);
+      const newReadMatch = /^Read\s+(.+?)(?:\s*(\([^)]+\)))?$/i.exec(clean);
+      const rawTarget = legacyMatch
+        ? legacyMatch[1].trim()
+        : newReadMatch
+          ? newReadMatch[1].trim()
+          : clean.replace(/^Read\s+/i, "").trim();
+      const shortName = shortenNotePathLabel(rawTarget);
+      const detail = (legacyMatch?.[2] || newReadMatch?.[2] || "").replace(/^lines\s+/i, "L").trim();
+      const existing = readNotes.get(shortName.toLowerCase());
+      if (existing) {
+        existing.count = (existing.count ?? 1) + 1;
+        if (detail && !existing.text.includes(detail)) {
+          existing.text = shortName;
+        }
+      } else {
+        const item: ToolActivityDisplayItem = {
+          icon: "📄",
+          text: detail ? `${shortName} (${detail})` : shortName,
+          title: rawTarget,
+          kind: "read",
+        };
+        readNotes.set(shortName.toLowerCase(), item);
+        ordered.push(item);
+      }
+      continue;
+    }
+
+    if (
+      name === "edit_note" ||
+      name === "replace_in_note" ||
+      name === "create_note" ||
+      name === "append_note" ||
+      name === "delete_note" ||
+      name === "set_frontmatter" ||
+      name === "rename_move_note"
+    ) {
+      // e.g. `Edited note: 📚 .../⚔️ Воин.md (mode=replace) (+93 / -77 lines).`
+      const editMatch =
+        /^(?:Edited note|Updated|Created note|Appended to note|Updated frontmatter):\s*(.+?\.md)\s*(?:\([^)]*\))?\s*(?:\((\+\d+\s*\/\s*-\d+\s*lines)\))?/i.exec(
+          clean,
+        );
+      if (editMatch) {
+        const fullPath = editMatch[1].trim();
+        const shortName = shortenNotePathLabel(fullPath);
+        const diffPart = editMatch[2] ? editMatch[2].replace(/lines/i, "строк") : "";
+        const key = `${name}:${shortName.toLowerCase()}`;
+        const existing = editNotes.get(key);
+        if (existing) {
+          existing.count = (existing.count ?? 1) + 1;
+          if (diffPart) existing.text = `${shortName} — ${diffPart}`;
+        } else {
+          const item: ToolActivityDisplayItem = {
+            icon: "✎",
+            text: diffPart ? `${shortName} — ${diffPart}` : shortName,
+            title: clean,
+            kind: "write",
+          };
+          editNotes.set(key, item);
+          ordered.push(item);
+        }
+      } else {
+        pushGeneric("✎", clean.replace(/\.$/, "").slice(0, 120), "write", clean);
+      }
+      continue;
+    }
+
+    if (name === "fetch_pages") {
+      const legacyFetched = /^Fetched\s+(\d+)\/(\d+)\s+pages\s+in\s+parallel:?$/i.exec(clean);
+      if (legacyFetched) {
+        legacyFetchPagesCount += Number(legacyFetched[1]) || 0;
+        legacyFetchPagesCalls += 1;
+        continue;
+      }
+      pushGeneric("🌐", clean.slice(0, 120), "web", clean);
+      continue;
+    }
+
+    if (name === "follow_links") {
+      pushGeneric("🔗", clean.slice(0, 120), "web", clean);
+      continue;
+    }
+
+    if (name === "analyze_sources") {
+      pushGeneric("🔬", clean.slice(0, 120), "web", clean);
+      continue;
+    }
+
+    if (name === "analyze_data") {
+      pushGeneric("📊", clean.slice(0, 120), "web", clean);
+      continue;
+    }
+
+    if (name === "fetch_page" || name === "web_search") {
+      pushGeneric("🌐", clean.slice(0, 120), "web", clean);
+      continue;
+    }
+
+    if (name === "web_research") {
+      const isNewSummary = /^Web research\s*\(/i.test(clean);
+      if (isNewSummary) {
+        pushGeneric("🔍", clean.slice(0, 120), "web", clean);
+      } else {
+        // Legacy stored messages kept the first prose line of the subagent answer.
+        legacyWebResearchCalls += 1;
+      }
+      continue;
+    }
+
+    pushGeneric(toolKindIcon(name), clean.replace(/\.$/, "").slice(0, 120), toolKindOf(name), clean);
+  }
+
+  if (legacyFetchPagesCalls > 0) {
+    ordered.push({
+      icon: "🌐",
+      text: tRaw("ai.askQa.toolsFetchedPagesSummary", {
+        pages: String(legacyFetchPagesCount),
+        calls: String(legacyFetchPagesCalls),
+      }),
+      kind: "web",
+    });
+  }
+  if (legacyWebResearchCalls > 0) {
+    ordered.push({
+      icon: "🔍",
+      text: "web_research",
+      kind: "web",
+      count: legacyWebResearchCalls,
+    });
+  }
+
+  return ordered;
+}
+
+function toolKindOf(name: string): ToolActivityDisplayItem["kind"] {
+  if (
+    name === "edit_note" ||
+    name === "replace_in_note" ||
+    name === "create_note" ||
+    name === "append_note" ||
+    name === "delete_note" ||
+    name === "set_frontmatter" ||
+    name === "rename_move_note" ||
+    name.endsWith("_task") ||
+    name === "manage_events"
+  ) {
+    return "write";
+  }
+  if (name === "read_note" || name === "get_outline" || name === "get_links" || name === "get_active_note") {
+    return "read";
+  }
+  if (
+    name === "fetch_page" ||
+    name === "fetch_pages" ||
+    name === "follow_links" ||
+    name === "web_search" ||
+    name === "web_research" ||
+    name === "analyze_sources" ||
+    name === "analyze_data"
+  ) {
+    return "web";
+  }
+  return "info";
+}
+
+function toolKindIcon(name: string): string {
+  if (name === "analyze_sources") return "🔬";
+  if (name === "analyze_data") return "📊";
+  switch (toolKindOf(name)) {
+    case "read":
+      return "📄";
+    case "write":
+      return "✎";
+    case "web":
+      return "🌐";
+    default:
+      return "🔧";
+  }
+}
+
+export function planStepIcon(status: ChatPlanStep["status"]): string {
+  switch (status) {
+    case "done":
+      return "✓";
+    case "in_progress":
+      return "●";
+    case "skipped":
+      return "—";
+    default:
+      return "○";
+  }
+}
+
+export function planStepStatusLabel(status: ChatPlanStep["status"]): string {
+  switch (status) {
+    case "done":
+      return tRaw("ai.askQa.planStepDone");
+    case "in_progress":
+      return tRaw("ai.askQa.planStepInProgress");
+    case "skipped":
+      return tRaw("ai.askQa.planStepSkipped");
+    default:
+      return tRaw("ai.askQa.planStepPending");
+  }
+}
+
+/**
+ * Render a model-authored step plan as compact interactive chips where clicking any chip
+ * expands its detail panel (model detail + tool actions captured during this step).
+ */
+export function renderPlanStepsWidget(
+  host: HTMLElement,
+  steps: ReadonlyArray<ChatPlanStepMeta>,
+  opts: {
+    expandedId: string | null;
+    onToggleStep: (stepId: string) => void;
+  },
+): void {
+  host.empty();
+  if (steps.length === 0) return;
+
+  const doneCount = steps.filter((s) => s.status === "done" || s.status === "skipped").length;
+  const head = host.createDiv({ cls: "ai-ask-live-plan-head" });
+  head.createSpan({
+    cls: "ai-ask-live-plan-title",
+    text: `📋 ${tRaw("ai.askQa.livePlanTitle")}`,
+  });
+  head.createSpan({
+    cls: "ai-ask-live-plan-count",
+    text: tRaw("ai.askQa.livePlanProgress", {
+      done: String(doneCount),
+      total: String(steps.length),
+    }),
+  });
+
+  const chipsRow = host.createDiv({ cls: "ai-ask-plan-chips" });
+  let activeStep: ChatPlanStepMeta | undefined;
+  let activeIndex = -1;
+
+  steps.forEach((step, idx) => {
+    const isExpanded = opts.expandedId === step.id;
+    if (isExpanded) {
+      activeStep = step;
+      activeIndex = idx;
+    }
+    const chip = chipsRow.createEl("button", {
+      cls: `ai-ask-step-chip is-${step.status}${isExpanded ? " is-expanded" : ""}`,
+      attr: {
+        type: "button",
+        "data-step-id": step.id,
+        "aria-expanded": isExpanded ? "true" : "false",
+        title: tRaw("ai.askQa.planStepInspectHint"),
+      },
+    });
+    chip.createSpan({
+      cls: "ai-ask-step-chip-icon",
+      text: planStepIcon(step.status),
+    });
+    chip.createSpan({
+      cls: "ai-ask-step-chip-label",
+      text: `${idx + 1}. ${step.title}`,
+    });
+    if (step.tools?.length) {
+      chip.createSpan({
+        cls: "ai-ask-step-chip-tools-count",
+        text: String(step.tools.length),
+        attr: { title: tRaw("ai.askQa.planStepDidActions") },
+      });
+    } else if (step.status === "done" && (step.result || "").trim()) {
+      chip.createSpan({
+        cls: "ai-ask-step-chip-has-result",
+        text: "✓",
+        attr: { title: step.result },
+      });
+    }
+    chip.createSpan({
+      cls: "ai-ask-step-chip-caret",
+      text: isExpanded ? "▴" : "▾",
+    });
+    chip.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      opts.onToggleStep(step.id);
+    });
+  });
+
+  if (activeStep) {
+    const step = activeStep;
+    const detailBox = host.createDiv({
+      cls: `ai-ask-step-detail is-${step.status}`,
+      attr: { "data-step-detail": step.id },
+    });
+    const dHead = detailBox.createDiv({ cls: "ai-ask-step-detail-head" });
+    dHead.createSpan({
+      cls: "ai-ask-step-detail-title",
+      text: `${planStepIcon(step.status)} ${activeIndex + 1}. ${step.title}`,
+    });
+    dHead.createSpan({
+      cls: `ai-ask-step-detail-status is-${step.status}`,
+      text: planStepStatusLabel(step.status),
+    });
+
+    const actionText = (step.action || step.detail || "").trim();
+    const resultText = (step.result || "").trim();
+    const hasTools = Boolean(step.tools?.length);
+
+    const addStepRow = (kind: "doing" | "planned" | "done", label: string, text: string) => {
+      const row = detailBox.createDiv({
+        cls: `ai-ask-step-row is-${kind}`,
+        attr: { "data-step-row": kind },
+      });
+      row.createSpan({ cls: "ai-ask-step-row-label", text: label });
+      row.createSpan({ cls: "ai-ask-step-row-text ai-ask-step-detail-text", text });
+    };
+
+    if (step.status === "in_progress") {
+      if (actionText) {
+        addStepRow("doing", `▶ ${tRaw("ai.askQa.planStepDoing")}`, actionText);
+      }
+      if (resultText) {
+        addStepRow("done", `✓ ${tRaw("ai.askQa.planStepDid")}`, resultText);
+      }
+    } else if (step.status === "done") {
+      if (resultText) {
+        addStepRow("done", `✓ ${tRaw("ai.askQa.planStepDid")}`, resultText);
+      }
+      if (actionText && (!resultText || actionText !== resultText)) {
+        addStepRow("planned", `▸ ${tRaw("ai.askQa.planStepPlanned")}`, actionText);
+      }
+    } else if (step.status === "skipped") {
+      if (actionText) {
+        addStepRow("planned", `— ${tRaw("ai.askQa.planStepPlanned")}`, actionText);
+      }
+      if (resultText) {
+        addStepRow("done", `✓ ${tRaw("ai.askQa.planStepDid")}`, resultText);
+      }
+    } else {
+      if (actionText) {
+        addStepRow("planned", `○ ${tRaw("ai.askQa.planStepPlanned")}`, actionText);
+      }
+    }
+
+    if (hasTools && step.tools) {
+      const toolsBox = detailBox.createDiv({ cls: "ai-ask-step-tools" });
+      toolsBox.createDiv({
+        cls: "ai-ask-step-tools-title",
+        text:
+          step.status === "done"
+            ? `✓ ${tRaw("ai.askQa.planStepDidActions")}`
+            : `⚙ ${tRaw("ai.askQa.planStepToolsLabel")}`,
+      });
+      const list = toolsBox.createEl("ul", { cls: "ai-ask-step-tools-list" });
+      for (const t of step.tools) {
+        const li = list.createEl("li", { cls: "ai-ask-step-tool-item" });
+        const label = t.target ? `${t.name} — ${t.target}` : t.name;
+        li.createSpan({ cls: "ai-ask-step-tool-name", text: label });
+        if (t.summary) {
+          li.createSpan({ cls: "ai-ask-step-tool-summary", text: t.summary });
+        }
+      }
+    }
+
+    if (!actionText && !resultText && !hasTools) {
+      detailBox.createDiv({
+        cls: "ai-ask-step-detail-text",
+        text: tRaw("ai.askQa.planStepNoDetail"),
+      });
+    }
+  }
 }
 
 

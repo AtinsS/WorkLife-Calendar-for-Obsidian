@@ -170,6 +170,15 @@ describe("ToolCallAccumulator", () => {
   it("yields nothing when no calls arrived", () => {
     expect(new ToolCallAccumulator().finalize()).toEqual([]);
   });
+
+  it("merges argument fragments when index and name are omitted or repeated", () => {
+    const acc = new ToolCallAccumulator();
+    acc.ingest([{ id: "c1", function: { name: "fetch_page", arguments: '{"url":' } }]);
+    acc.ingest([{ function: { name: "fetch_page", arguments: '"https://a.test"}' } }]);
+    expect(acc.finalize()).toEqual([
+      { id: "c1", name: "fetch_page", args: { url: "https://a.test" } },
+    ]);
+  });
 });
 
 describe("toWireTools", () => {
@@ -268,6 +277,39 @@ describe("toWireMessages", () => {
       { role: "system", content: "sys" },
       { role: "user", content: "hi" },
     ]);
+  });
+
+  it("carries reasoning_content on OpenAI-compatible assistant turns and MiMo thinking tool calls", () => {
+    const openai = { provider: "openai" as const, url: "https://api.xiaomimimo.com/v1" };
+    const msgs: AiChatMessage[] = [
+      {
+        role: "assistant",
+        content: "",
+        reasoning_content: "Need to inspect the note first.",
+        tool_calls: [{ id: "call_1", name: "read_note", args: { path: "Guide.md" } }],
+      },
+    ];
+    const explicit = toWireMessages(openai, msgs, { model: "mimo-v2.6-pro", think: true });
+    expect(explicit[0]).toMatchObject({
+      role: "assistant",
+      reasoning_content: "Need to inspect the note first.",
+    });
+
+    // When a MiMo thinking tool-call turn had no reasoning text, still send "" so the API does not reject it.
+    const noReasoning: AiChatMessage[] = [
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [{ id: "call_1", name: "read_note", args: { path: "Guide.md" } }],
+      },
+    ];
+    const mimoThinking = toWireMessages(openai, noReasoning, { model: "mimo-v2.6-pro", think: true });
+    expect((mimoThinking[0] as Record<string, unknown>).reasoning_content).toBe("");
+
+    // When requireReasoningContent is forced, every assistant message gets reasoning_content.
+    const plainAssistant: AiChatMessage[] = [{ role: "assistant", content: "hi" }];
+    const forced = toWireMessages(openai, plainAssistant, { requireReasoningContent: true });
+    expect((forced[0] as Record<string, unknown>).reasoning_content).toBe("");
   });
 });
 

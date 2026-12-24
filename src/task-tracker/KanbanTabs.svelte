@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { TaskStatus } from "./types";
   import { tasks, activeTab, selectedDate, taskFilter } from "./stores";
+  import { sameCalendarDayUID } from "./freeSlot";
   import { t } from "../i18n";
 
   $: currentDate = $selectedDate;
@@ -10,7 +11,7 @@
     for (const task of $tasks) {
       // Undated tasks live in the Inbox corner mode — not in day status tabs.
       if (!task.dateUID || !/(\d{4}-\d{2}-\d{2})/.test(task.dateUID)) continue;
-      if (currentDate && task.dateUID !== currentDate) continue;
+      if (currentDate && !sameCalendarDayUID(task.dateUID, currentDate)) continue;
       if ($taskFilter.projectId && task.projectId !== $taskFilter.projectId) continue;
       if (task.status === "done") {
         result.done++;

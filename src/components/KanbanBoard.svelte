@@ -3,13 +3,13 @@
   import { moment as obsMoment } from "obsidian";
   import type { App } from "obsidian";
   import { get } from "svelte/store";
-  import { getDateUID } from "obsidian-daily-notes-interface";
   import { tasks, projects, updateTaskStatus, updateTask, carryOverOverdueTasks, kanbanBoards, setTaskKanbanColumn, saveKanbanBoardFilters } from "../task-tracker/stores";
   import { requestTaskDeletion } from "../task-tracker/taskDeletion";
   import { activeTimers, formatDuration } from "../task-tracker/TimerManager";
   import type { ITask, TaskStatus, IProject, IKanbanColumnDef } from "../task-tracker/types";
   
   import { settings } from "../ui/stores";
+  import { dateStrFromUID } from "../task-tracker/freeSlot";
   import { t } from "../i18n";
 
   const momentFn = obsMoment as unknown as (inp?: unknown, format?: string, strict?: boolean) => import("moment").Moment;
@@ -172,8 +172,8 @@
     }
   }
 
-  // Reactive filter UID — use getDateUID to match actual task dateUID format
-  $: filterDateUID = filterMode === "all" ? null : getDateUID(momentFn(filterDateStr, "YYYY-MM-DD"), "day");
+  // Reactive filter UID — match by calendar day so "day-YYYY-MM-DD" and "day-YYYY-MM-DDT..." both work
+  $: filterDateDay = filterMode === "all" ? null : filterDateStr;
 
   function matchesFilters(t: ITask): boolean {
     // Board ⇄ project binding: project boards only show their project's tasks
@@ -183,7 +183,7 @@
       if (!hay.includes(searchQ)) return false;
     }
     if (filterMode === "all") return true;
-    return t.dateUID === filterDateUID;
+    return Boolean(filterDateDay && dateStrFromUID(t.dateUID) === filterDateDay);
   }
 
   function sortColumnTasks(list: ITask[], statuses: TaskStatus[]): ITask[] {

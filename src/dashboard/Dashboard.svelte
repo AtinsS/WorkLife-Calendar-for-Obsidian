@@ -16,6 +16,7 @@
     reorderCards,
   } from "./storage";
   import { tasks, projects, updateTaskStatus, updateTask } from "../task-tracker/stores";
+  import { sameCalendarDayUID } from "../task-tracker/freeSlot";
   import { requestTaskDeletion } from "../task-tracker/taskDeletion";
   import { habits, habitLogs, toggleHabitCompletion, getHabitProgressOnDate, addHabit, updateHabit, removeHabit } from "../habit-tracker/stores";
   import { requestTaskEdit } from "../task-tracker/taskEdit";
@@ -269,12 +270,7 @@
   $: todayStr = now.format("YYYY-MM-DD");
   $: todayDateUID = getDateUID(now, "day");
   $: todayAllTasks = $tasks
-    .filter((t) => {
-      if (t.dateUID === todayDateUID) return true;
-      // Fallback: match by calendar day (legacy / timezone-shifted UIDs)
-      const d = t.dateUID?.match(/^day-(\d{4}-\d{2}-\d{2})/)?.[1];
-      return d === todayStr;
-    })
+    .filter((t) => sameCalendarDayUID(t.dateUID, todayDateUID))
     .sort((a, b) => {
       if (a.status === "done" && b.status !== "done") return 1;
       if (a.status !== "done" && b.status === "done") return -1;

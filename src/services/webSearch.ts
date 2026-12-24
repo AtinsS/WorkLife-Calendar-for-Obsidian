@@ -1,5 +1,6 @@
 import { requestUrl } from "obsidian";
 import { errorMessage } from "../utils/sanitize";
+import { fetchPageText, isFetchablePageUrl, isObsidianOrigin } from "./pageFetch";
 
 export interface WebSearchResult {
   title: string;
@@ -13,6 +14,12 @@ export interface WebSearchResponse {
   error?: string;
   /** Which backend produced the hits (for diagnostics). */
   source?: string;
+}
+
+export interface SearchBackendConfig {
+  braveSearchApiKey?: string;
+  tavilyApiKey?: string;
+  searxngUrl?: string;
 }
 
 /**
@@ -180,6 +187,99 @@ function resolveUrl(href: string): string {
   }
 }
 
+/** Decode Bing `/ck/a?...&u=a1<base64url>` redirect target to the real URL. */
+function decodeBingUrl(rawHref: string): string {
+  const cleanedHref = decodeHtml(rawHref);
+  try {
+    const m = /[?&]u=a1([A-Za-z0-9_-]+)/.exec(cleanedHref);
+    if (m?.[1]) {
+      const b64 = m[1].replace(/-/g, "+").replace(/_/g, "/");
+      const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+      if (typeof atob === "function") {
+        const bin = atob(padded);
+        // UTF-8 safe decode for URLs with Cyrillic characters.
+        try {
+          const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+          return new TextDecoder().decode(bytes);
+        } catch {
+          return bin;
+        }
+      }
+      if (typeof Buffer !== "undefined") {
+        return Buffer.from(padded, "base64").toString("utf8");
+      }
+    }
+  } catch {
+    /* fall through */
+  }
+  return cleanedHref;
+}
+
+/** Parse Bing search HTML (`bing.com/search`) results. Optional `expectedHost` enforces `site:` scope. */
+export function parseBingHtml(html: string, max = 5, expectedHost?: string): WebSearchResult[] {
+  const results: WebSearchResult[] = [];
+  const seen = new Set<string>();
+  if (!html) return results;
+  const blocks = html.match(/<li class="b_algo"[^>]*>[\s\S]*?<\/li>/gi) ?? [];
+  const hostFilter = (expectedHost || "").trim().toLowerCase().replace(/^www\./, "");
+
+  for (const block of blocks) {
+    const linkMatch =
+      /<h2[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i.exec(block) ||
+      /<a[^>]+href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/i.exec(block);
+    if (!linkMatch) continue;
+    const url = decodeBingUrl(linkMatch[1] || "");
+    const title = decodeHtml(linkMatch[2] || "");
+    if (!url || !title || !/^https?:\/\//i.test(url) || url.includes("bing.com/")) continue;
+
+    if (hostFilter) {
+      try {
+        const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+        if (host !== hostFilter && !host.endsWith(`.${hostFilter}`)) continue;
+      } catch {
+        continue;
+      }
+    }
+
+    if (seen.has(url)) continue;
+    seen.add(url);
+
+    const snipMatch = /<p[^>]*>([\s\S]*?)<\/p>/i.exec(block);
+    const snippet = snipMatch ? decodeHtml(snipMatch[1] || "") : "";
+    results.push({ title, url, snippet });
+    if (results.length >= max) break;
+  }
+  return results;
+}
+
+/** Extract the raw `site:` token (`host` + optional non-wiki path) from a search query. */
+function extractSiteTarget(query: string): { host: string; rawSite: string; fullSiteQuery: string; isWikiPath: boolean } | null {
+  const m = /(?:^|\s)site:([a-z0-9.-]+(?:\/[a-z0-9._/-]*)?)/i.exec(query);
+  if (!m) return null;
+  const rawSite = m[1].replace(/\/+$/, "");
+  const host = rawSite.split("/")[0];
+  const afterHost = rawSite.slice(host.length).replace(/\/+$/, "");
+  const isWikiPath = !afterHost || /^\/[a-z]{2}(?:-[a-z]+)?$/i.test(afterHost) || /\/wiki(?:\/|$)/i.test(afterHost);
+  const rest = (query.slice(0, m.index) + " " + query.slice(m.index + m[0].length)).trim();
+  const fullSiteQuery = `site:${rawSite}${rest ? ` ${rest}` : ""}`.trim();
+  return { host, rawSite, fullSiteQuery, isWikiPath };
+}
+
+/** Extract direct `http(s)://...` URL or `site:<host>/<path>` URL from a search query for direct probing. */
+export function extractDirectProbeUrlFromQuery(query: string): string | null {
+  const urlMatch = /https?:\/\/[^\s"'<>()[\]]+/i.exec(query);
+  if (urlMatch) {
+    const clean = urlMatch[0].replace(/[.,;:!?]+$/, "");
+    if (isFetchablePageUrl(clean)) return clean;
+  }
+  const site = extractSiteTarget(query);
+  if (site && !site.isWikiPath && site.rawSite.includes("/")) {
+    const direct = `https://${site.rawSite}`;
+    if (isFetchablePageUrl(direct)) return direct;
+  }
+  return null;
+}
+
 /** Parse DuckDuckGo HTML (`html.duckduckgo.com`) results. */
 export function parseDdgHtml(html: string, max = 5): WebSearchResult[] {
   const results: WebSearchResult[] = [];
@@ -265,6 +365,7 @@ export async function searchWikipedia(
   query: string,
   max = 5,
   lang: "ru" | "en" = "ru",
+  _signal?: AbortSignal,
 ): Promise<WebSearchResult[]> {
   const url = `https://${lang}.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(
     query,
@@ -288,12 +389,548 @@ export async function searchWikipedia(
   return out;
 }
 
+/** Strip HTML tags from MediaWiki search excerpts cleanly. */
+function stripHtmlSnippet(s: string): string {
+  return (s || "")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Parse a `site:<host>[/path] terms...` search query into MediaWiki site base + clean terms.
+ * LLMs frequently pass queries like `site:terraria.wiki.gg/ru/wiki/ Зенит` which DuckDuckGo rejects.
+ */
+export function parseSiteSearchQuery(
+  query: string,
+): { wikiBase: string; terms: string[]; hostOnlyQuery: string } | null {
+  const m = /(?:^|\s)site:([a-z0-9.-]+(?:\/[a-z0-9._/-]*)?)/i.exec(query);
+  if (!m) return null;
+  const rawSite = m[1].replace(/\/+$/, "");
+  const rest = (query.slice(0, m.index) + " " + query.slice(m.index + m[0].length)).trim();
+  // Build MediaWiki base: keep optional language prefix like `/ru`, drop `/wiki/...`.
+  const host = rawSite.split("/")[0];
+  const afterHost = rawSite.slice(host.length).replace(/\/wiki(?:\/.*)?$/i, "").replace(/\/+$/, "");
+  const langPrefix = /^\/[a-z]{2}(?:-[a-z]+)?$/i.test(afterHost) ? afterHost : "";
+  const wikiBase = `https://${host}${langPrefix}`;
+  const terms = rest
+    .split(/\s+(?:или|or)\s+|[,;|]+/i)
+    .map((t) => t.replace(/^["'«»]+|["'«»]+$/g, "").trim())
+    .filter(Boolean);
+  const hostOnlyQuery = `site:${host}${rest ? ` ${rest}` : ""}`.trim();
+  return { wikiBase, terms, hostOnlyQuery };
+}
+
+/** Search a MediaWiki site directly via `api.php?action=query&list=search`. */
+export async function searchMediaWikiSite(
+  wikiBase: string,
+  query: string,
+  max = 5,
+  _signal?: AbortSignal,
+): Promise<WebSearchResult[]> {
+  const trimmed = wikiBase.replace(/\/+$/, "");
+  const hostEnd = trimmed.indexOf("://") >= 0 ? trimmed.indexOf("://") + 3 : 0;
+  const slashIdx = trimmed.indexOf("/", hostEnd);
+  const origin = slashIdx >= 0 ? trimmed.slice(0, slashIdx) : trimmed;
+  const pathPart = slashIdx >= 0 ? trimmed.slice(slashIdx) : "";
+  const langPrefix = pathPart ? `${pathPart.replace(/\/+$/, "")}/` : "/";
+  const articleBase = `${origin}${langPrefix}wiki/`;
+
+  const url = `${origin}${langPrefix}api.php?action=query&list=search&srsearch=${encodeURIComponent(
+    query,
+  )}&srlimit=${Math.max(1, Math.min(10, max))}&format=json&formatversion=2&utf8=1`;
+
+  const resp = await requestUrl({
+    url,
+    method: "GET",
+    headers: { Accept: "application/json" },
+    throw: false,
+  });
+  if (resp.status !== 200 || !resp.json) throw new Error(`Wiki search HTTP ${resp.status}`);
+  const data = resp.json as {
+    query?: { search?: Array<{ title?: string; snippet?: string }> };
+  };
+  const hits = data.query?.search ?? [];
+  const out: WebSearchResult[] = [];
+  for (const h of hits) {
+    if (!h.title) continue;
+    out.push({
+      title: h.title,
+      url: `${articleBase}${encodeURIComponent(h.title.replace(/ /g, "_"))}`,
+      snippet: stripHtmlSnippet(h.snippet || ""),
+    });
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/** Full-text MediaWiki search on Wikipedia (stronger than OpenSearch). */
+export async function searchWikipediaFullText(
+  query: string,
+  max = 5,
+  lang: "ru" | "en" = "ru",
+  _signal?: AbortSignal,
+): Promise<WebSearchResult[]> {
+  return await searchMediaWikiSite(`https://${lang}.wikipedia.org`, query, max, _signal);
+}
+
+/** Optional Brave Search API backend (used only when `braveSearchApiKey` is configured). */
+async function searchBrave(
+  query: string,
+  max: number,
+  apiKey: string,
+  _signal?: AbortSignal,
+): Promise<WebSearchResult[]> {
+  const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(
+    query,
+  )}&count=${Math.max(1, Math.min(10, max))}`;
+  const resp = await requestUrl({
+    url,
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      "X-Subscription-Token": apiKey,
+    },
+    throw: false,
+  });
+  if (resp.status !== 200) throw new Error(`Brave HTTP ${resp.status}`);
+  const data = resp.json as {
+    web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
+  };
+  const hits = data?.web?.results ?? [];
+  return hits
+    .filter((h): h is { title: string; url: string; description?: string } => Boolean(h.title && h.url))
+    .slice(0, max)
+    .map((h) => ({
+      title: h.title,
+      url: h.url,
+      snippet: stripHtmlSnippet(h.description || ""),
+    }));
+}
+
+/** Optional Tavily Search API backend (used only when `tavilyApiKey` is configured). */
+async function searchTavily(
+  query: string,
+  max: number,
+  apiKey: string,
+  _signal?: AbortSignal,
+): Promise<WebSearchResult[]> {
+  const resp = await requestUrl({
+    url: "https://api.tavily.com/search",
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      query,
+      max_results: Math.max(1, Math.min(10, max)),
+      search_depth: "basic",
+    }),
+    throw: false,
+  });
+  if (resp.status !== 200) throw new Error(`Tavily HTTP ${resp.status}`);
+  const data = resp.json as {
+    results?: Array<{ title?: string; url?: string; content?: string }>;
+  };
+  const hits = data?.results ?? [];
+  return hits
+    .filter((h): h is { title: string; url: string; content?: string } => Boolean(h.title && h.url))
+    .slice(0, max)
+    .map((h) => ({
+      title: h.title,
+      url: h.url,
+      snippet: stripHtmlSnippet((h.content || "").slice(0, 300)),
+    }));
+}
+
+/** Optional SearXNG JSON search backend (self-hosted or public instance). */
+async function searchSearxng(
+  query: string,
+  max: number,
+  baseUrl: string,
+  _signal?: AbortSignal,
+): Promise<WebSearchResult[]> {
+  const cleanBase = baseUrl.trim().replace(/\/+$/, "");
+  const url = `${cleanBase}/search?q=${encodeURIComponent(query)}&format=json`;
+  const resp = await requestUrl({
+    url,
+    method: "GET",
+    headers: { Accept: "application/json" },
+    throw: false,
+  });
+  if (resp.status !== 200) throw new Error(`SearXNG HTTP ${resp.status}`);
+  const data = resp.json as {
+    results?: Array<{ title?: string; url?: string; content?: string }>;
+  };
+  const hits = data?.results ?? [];
+  return hits
+    .filter((h): h is { title: string; url: string; content?: string } => Boolean(h.title && h.url))
+    .slice(0, max)
+    .map((h) => ({
+      title: h.title,
+      url: h.url,
+      snippet: stripHtmlSnippet((h.content || "").slice(0, 300)),
+    }));
+}
+
+/**
+ * Simplify an over-constrained search query (boolean operators, quotes, long `site:` paths)
+ * so a fallback search still returns useful hits instead of 0 results.
+ */
+export function simplifySearchQuery(query: string): string {
+  const siteParsed = parseSiteSearchQuery(query);
+  const base = siteParsed ? siteParsed.terms.join(" ") : query;
+  const cleaned = base
+    .replace(/\b(?:OR|AND|NOT|ИЛИ)\b/gi, " ")
+    .replace(/["'«»()[\]{}]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const tokens = cleaned.split(" ").filter((w) => w.length >= 2);
+  return tokens.slice(0, 5).join(" ").trim();
+}
+
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
+/** Per-session web search cache to avoid repeating identical network lookups. */
+const WEB_SEARCH_CACHE_TTL_MS = 10 * 60_000;
+const WEB_SEARCH_CACHE_MAX = 50;
+const webSearchCache = new Map<string, { expiresAt: number; response: WebSearchResponse }>();
+
+export function clearWebSearchCache(): void {
+  webSearchCache.clear();
+}
+
+function readCachedSearch(key: string): WebSearchResponse | null {
+  const hit = webSearchCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    webSearchCache.delete(key);
+    return null;
+  }
+  webSearchCache.delete(key);
+  webSearchCache.set(key, hit);
+  return {
+    ...hit.response,
+    results: hit.response.results.map((r) => ({ ...r })),
+  };
+}
+
+function writeCachedSearch(key: string, response: WebSearchResponse): void {
+  if (!response.ok || response.results.length === 0) return;
+  if (webSearchCache.size >= WEB_SEARCH_CACHE_MAX) {
+    const oldestKey = webSearchCache.keys().next().value;
+    if (oldestKey !== undefined) webSearchCache.delete(oldestKey);
+  }
+  webSearchCache.set(key, {
+    expiresAt: Date.now() + WEB_SEARCH_CACHE_TTL_MS,
+    response: {
+      ...response,
+      results: response.results.map((r) => ({ ...r })),
+    },
+  });
+}
+
+/** Read optional search API config from the settings store (safe fallback when store is empty). */
+async function loadOptionalSearchConfig(): Promise<SearchBackendConfig> {
+  try {
+    const { get } = await import("svelte/store");
+    const { settings } = await import("../ui/stores");
+    const s = get(settings) as SearchBackendConfig | undefined;
+    return {
+      braveSearchApiKey: s?.braveSearchApiKey?.trim() || "",
+      tavilyApiKey: s?.tavilyApiKey?.trim() || "",
+      searxngUrl: s?.searxngUrl?.trim() || "",
+    };
+  } catch {
+    return {};
+  }
+}
+
+async function tryDuckDuckGo(
+  q: string,
+  max: number,
+  signal: AbortSignal | undefined,
+  errors: string[],
+): Promise<WebSearchResponse | null> {
+  const htmlBackends: Array<{
+    name: string;
+    url: string;
+    parse: (html: string, max: number) => WebSearchResult[];
+    post?: boolean;
+  }> = [
+    {
+      name: "duckduckgo-html",
+      url: `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`,
+      parse: parseDdgHtml,
+    },
+    {
+      name: "duckduckgo-lite",
+      url: `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}`,
+      parse: parseDdgLite,
+    },
+    {
+      name: "duckduckgo-post",
+      url: `https://html.duckduckgo.com/html/`,
+      parse: parseDdgHtml,
+      post: true,
+    },
+  ];
+
+  for (const backend of htmlBackends) {
+    try {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      let html = "";
+      if (backend.post) {
+        const resp = await requestUrl({
+          url: backend.url,
+          method: "POST",
+          headers: {
+            "User-Agent": UA,
+            "Content-Type": "application/x-www-form-urlencoded",
+            Accept: "text/html",
+          },
+          body: `q=${encodeURIComponent(q)}`,
+          throw: false,
+        });
+        if (resp.status !== 200) throw new Error(`HTTP ${resp.status}`);
+        html = resp.text;
+      } else {
+        html = await fetchHtml(backend.url, signal);
+      }
+      const results = backend.parse(html, max);
+      if (results.length > 0) {
+        return { ok: true, results, source: backend.name };
+      }
+      errors.push(`${backend.name}: no results`);
+    } catch (e) {
+      if ((e as Error)?.name === "AbortError") throw e;
+      errors.push(`${backend.name}: ${errorMessage(e)}`);
+    }
+  }
+  return null;
+}
+
+async function tryBing(
+  q: string,
+  max: number,
+  signal: AbortSignal | undefined,
+  errors: string[],
+  expectedHost?: string,
+): Promise<WebSearchResponse | null> {
+  try {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const url = `https://www.bing.com/search?q=${encodeURIComponent(q)}`;
+    const html = await fetchHtml(url, signal);
+    const results = parseBingHtml(html, max, expectedHost);
+    if (results.length > 0) {
+      return { ok: true, results, source: "bing" };
+    }
+    errors.push("bing: no results");
+  } catch (e) {
+    if ((e as Error)?.name === "AbortError") throw e;
+    errors.push(`bing: ${errorMessage(e)}`);
+  }
+  return null;
+}
+
+/**
+ * Search the web. Order:
+ * 1. Session cache hit
+ * 2. Direct `site:<wiki>` MediaWiki API search when query targets a wiki
+ * 3. Optional configured APIs (Brave / Tavily / SearXNG)
+ * 4. DuckDuckGo HTML / Lite / POST + Bing HTML (with simplified-query retry if 0 results)
+ * 5. Direct URL / `site:<host>/<path>` probe via SPA-aware `fetchPageText` when query names an exact page
+ * 6. Wikipedia MediaWiki full-text + OpenSearch (skipped for non-wiki `site:` queries)
+ */
+export async function searchWeb(
+  query: string,
+  max = 5,
+  signal?: AbortSignal,
+  config?: SearchBackendConfig,
+): Promise<WebSearchResponse> {
+  const q = query.trim();
+  if (!q) return { ok: false, results: [], error: "Empty query" };
+
+  const cacheKey = `${max}::${q.toLowerCase()}`;
+  const cached = readCachedSearch(cacheKey);
+  if (cached) return { ...cached, source: `${cached.source || "cached"} (cached)` };
+
+  const errors: string[] = [];
+  const cfg = config ?? (await loadOptionalSearchConfig());
+  const siteTarget = extractSiteTarget(q);
+
+  const finish = (res: WebSearchResponse): WebSearchResponse => {
+    writeCachedSearch(cacheKey, res);
+    return res;
+  };
+
+  // 1. If the query has `site:<host>[/lang/wiki/] ...`, try that MediaWiki's own search API directly.
+  const siteQuery = parseSiteSearchQuery(q);
+  const shouldTryMediaWiki = Boolean(siteQuery && siteQuery.terms.length > 0 && (!siteTarget || siteTarget.isWikiPath));
+  if (shouldTryMediaWiki && siteQuery) {
+    try {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      // If multiple items were OR'd together (`ИЛИ` / `OR` / commas), search first 3 terms and merge.
+      const directResults: WebSearchResult[] = [];
+      const seenUrls = new Set<string>();
+      for (const term of siteQuery.terms.slice(0, 4)) {
+        const hits = await searchMediaWikiSite(siteQuery.wikiBase, term, max, signal);
+        for (const h of hits) {
+          if (!seenUrls.has(h.url)) {
+            seenUrls.add(h.url);
+            directResults.push(h);
+          }
+          if (directResults.length >= max) break;
+        }
+        if (directResults.length >= max) break;
+      }
+      if (directResults.length > 0) {
+        return finish({ ok: true, results: directResults.slice(0, max), source: "site-mediawiki" });
+      }
+      errors.push("site-mediawiki: no results");
+    } catch (e) {
+      if ((e as Error)?.name === "AbortError") throw e;
+      errors.push(`site-mediawiki: ${errorMessage(e)}`);
+    }
+  }
+
+  const effectiveSearchQuery =
+    siteTarget && !siteTarget.isWikiPath ? siteTarget.fullSiteQuery : (siteQuery?.hostOnlyQuery ?? q);
+  const expectedSiteHost = siteTarget?.host;
+
+  // 2. Optional configured search APIs (Brave / Tavily / SearXNG).
+  if (cfg.braveSearchApiKey) {
+    try {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const results = await searchBrave(effectiveSearchQuery, max, cfg.braveSearchApiKey, signal);
+      if (results.length > 0) return finish({ ok: true, results, source: "brave" });
+      errors.push("brave: no results");
+    } catch (e) {
+      if ((e as Error)?.name === "AbortError") throw e;
+      errors.push(`brave: ${errorMessage(e)}`);
+    }
+  }
+  if (cfg.tavilyApiKey) {
+    try {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const results = await searchTavily(effectiveSearchQuery, max, cfg.tavilyApiKey, signal);
+      if (results.length > 0) return finish({ ok: true, results, source: "tavily" });
+      errors.push("tavily: no results");
+    } catch (e) {
+      if ((e as Error)?.name === "AbortError") throw e;
+      errors.push(`tavily: ${errorMessage(e)}`);
+    }
+  }
+  if (cfg.searxngUrl) {
+    try {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const results = await searchSearxng(effectiveSearchQuery, max, cfg.searxngUrl, signal);
+      if (results.length > 0) return finish({ ok: true, results, source: "searxng" });
+      errors.push("searxng: no results");
+    } catch (e) {
+      if ((e as Error)?.name === "AbortError") throw e;
+      errors.push(`searxng: ${errorMessage(e)}`);
+    }
+  }
+
+  // 3. Keyless HTML search engines: DuckDuckGo HTML / Lite / POST, then Bing.
+  const ddgPrimary = await tryDuckDuckGo(effectiveSearchQuery, max, signal, errors);
+  if (ddgPrimary) return finish(ddgPrimary);
+
+  const bingPrimary = await tryBing(effectiveSearchQuery, max, signal, errors, expectedSiteHost);
+  if (bingPrimary) return finish(bingPrimary);
+
+  // 4. If the query was complex or had `site:`, retry DuckDuckGo & Bing with simplified keywords.
+  const simplified = simplifySearchQuery(q);
+  if (simplified && simplified.toLowerCase() !== effectiveSearchQuery.toLowerCase()) {
+    const ddgSimple = await tryDuckDuckGo(simplified, max, signal, errors);
+    if (ddgSimple) return finish(ddgSimple);
+    const bingSimple = await tryBing(simplified, max, signal, errors, expectedSiteHost);
+    if (bingSimple) return finish(bingSimple);
+  }
+
+  // 5. Direct URL / `site:<host>/<path>` probe (crucial for unindexed SPA portals like site:jobs.friend.work/skillbox).
+  const probeUrl = extractDirectProbeUrlFromQuery(q);
+  if (probeUrl) {
+    try {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const page = await fetchPageText(probeUrl, {
+        maxChars: 2200,
+        signal,
+        timeoutMs: 9_000,
+      });
+      if (page.ok && page.text) {
+        return finish({
+          ok: true,
+          source: page.viaApi ? "direct-page-api" : "direct-page",
+          results: [
+            {
+              title: page.title || probeUrl,
+              url: page.url,
+              snippet: page.text.replace(/\s+/g, " ").slice(0, 360),
+            },
+            ...(page.links ?? []).slice(0, Math.max(0, max - 1)).map((l) => ({
+              title: l.text,
+              url: l.url,
+              snippet: `Link from ${page.title || probeUrl}`,
+            })),
+          ].slice(0, max),
+        });
+      }
+      errors.push(`direct-page: ${page.error || "empty"}`);
+    } catch (e) {
+      if ((e as Error)?.name === "AbortError") throw e;
+      errors.push(`direct-page: ${errorMessage(e)}`);
+    }
+  }
+
+  // 6. Wikipedia MediaWiki full-text + OpenSearch fallback — skip for non-wiki `site:` queries.
+  const isWikipediaSite = !expectedSiteHost || /(?:^|\.)wikipedia\.org$/i.test(expectedSiteHost);
+  if (isWikipediaSite) {
+    const wikiQuery = simplified || q;
+    for (const lang of ["ru", "en"] as const) {
+      try {
+        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        const wikiFull = await searchWikipediaFullText(wikiQuery, max, lang, signal);
+        if (wikiFull.length > 0) {
+          return finish({ ok: true, results: wikiFull, source: `wikipedia-fulltext-${lang}` });
+        }
+      } catch (e) {
+        if ((e as Error)?.name === "AbortError") throw e;
+        errors.push(`wikipedia-fulltext-${lang}: ${errorMessage(e)}`);
+      }
+      try {
+        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        const wiki = await searchWikipedia(wikiQuery, max, lang, signal);
+        if (wiki.length > 0) {
+          return finish({ ok: true, results: wiki, source: `wikipedia-${lang}` });
+        }
+        errors.push(`wikipedia-${lang}: no results`);
+      } catch (e) {
+        if ((e as Error)?.name === "AbortError") throw e;
+        errors.push(`wikipedia-${lang}: ${errorMessage(e)}`);
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    results: [],
+    error: errors.join(" | ") || "No results",
+  };
+}
+
 async function fetchHtml(url: string, signal?: AbortSignal): Promise<string> {
   // requestUrl is the reliable path inside Obsidian (bypasses CORS).
-  // Try it first; window.fetch only as a fallback that supports AbortSignal.
+  // Outside Obsidian, fall back to window.fetch only when available.
+  let primaryError = "";
   try {
     const resp = await requestUrl({
       url,
@@ -311,118 +948,36 @@ async function fetchHtml(url: string, signal?: AbortSignal): Promise<string> {
     if (resp.status !== 200) {
       throw new Error(`HTTP ${resp.status}`);
     }
+    primaryError = "Empty response body";
   } catch (e) {
     if ((e as Error)?.name === "AbortError") throw e;
-    // continue to fetch fallback
+    primaryError = errorMessage(e) || "requestUrl failed";
   }
 
+  if (isObsidianOrigin()) {
+    throw new Error(primaryError || "requestUrl failed");
+  }
   if (typeof window.fetch !== "function") {
-    throw new Error("requestUrl failed and fetch unavailable");
+    throw new Error(primaryError || "requestUrl failed and fetch unavailable");
   }
-  const resp = await window.fetch(url, {
-    method: "GET",
-    headers: {
-      "User-Agent": UA,
-      Accept: "text/html,application/xhtml+xml",
-      "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
-    },
-    signal,
-  });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  return await resp.text();
-}
-
-/**
- * Search the web. Tries several HTML backends, then Wikipedia.
- * All keyless — works offline-of-config, may be blocked by some networks.
- */
-export async function searchWeb(
-  query: string,
-  max = 5,
-  signal?: AbortSignal,
-): Promise<WebSearchResponse> {
-  const q = query.trim();
-  if (!q) return { ok: false, results: [], error: "Empty query" };
-
-  const htmlBackends: Array<{
-    name: string;
-    url: string;
-    parse: (html: string, max: number) => WebSearchResult[];
-  }> = [
-    {
-      name: "duckduckgo-html",
-      url: `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`,
-      parse: parseDdgHtml,
-    },
-    {
-      name: "duckduckgo-lite",
-      url: `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}`,
-      parse: parseDdgLite,
-    },
-    {
-      name: "duckduckgo-post",
-      url: `https://html.duckduckgo.com/html/`,
-      parse: parseDdgHtml,
-    },
-  ];
-
-  const errors: string[] = [];
-
-  for (const backend of htmlBackends) {
-    try {
-      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-
-      let html = "";
-      if (backend.name === "duckduckgo-post") {
-        // Some networks block GET but allow the POST form endpoint
-        const resp = await requestUrl({
-          url: backend.url,
-          method: "POST",
-          headers: {
-            "User-Agent": UA,
-            "Content-Type": "application/x-www-form-urlencoded",
-            Accept: "text/html",
-          },
-          body: `q=${encodeURIComponent(q)}`,
-          throw: false,
-        });
-        if (resp.status !== 200) throw new Error(`HTTP ${resp.status}`);
-        html = resp.text;
-      } else {
-        html = await fetchHtml(backend.url, signal);
-      }
-
-      const results = backend.parse(html, max);
-      if (results.length > 0) {
-        return { ok: true, results, source: backend.name };
-      }
-      errors.push(`${backend.name}: no results`);
-    } catch (e) {
-      if ((e as Error)?.name === "AbortError") throw e;
-      errors.push(`${backend.name}: ${errorMessage(e)}`);
+  try {
+    const resp = await window.fetch(url, {
+      method: "GET",
+      headers: {
+        Accept: "text/html,application/xhtml+xml",
+      },
+      signal,
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return await resp.text();
+  } catch (e) {
+    if ((e as Error)?.name === "AbortError") throw e;
+    const msg = errorMessage(e);
+    if (/^failed to fetch$/i.test(msg.trim()) && primaryError) {
+      throw new Error(primaryError);
     }
+    throw e;
   }
-
-  // Wikipedia fallback — almost always reachable
-  for (const lang of ["ru", "en"] as const) {
-    try {
-      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      const wiki = await searchWikipedia(q, max, lang);
-      if (wiki.length > 0) {
-        return { ok: true, results: wiki, source: `wikipedia-${lang}` };
-      }
-      errors.push(`wikipedia-${lang}: no results`);
-    } catch (e) {
-      if ((e as Error)?.name === "AbortError") throw e;
-      errors.push(`wikipedia-${lang}: ${errorMessage(e)}`);
-    }
-  }
-
-  return {
-    ok: false,
-    results: [],
-    error: errors.join(" | ") || "No results",
-  };
 }
 
 /** Format search hits as a prompt block. Optional `pages` add extracted page text. */

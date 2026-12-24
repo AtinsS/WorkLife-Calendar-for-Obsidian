@@ -4,7 +4,7 @@ import { TOGGLE_TASK_SIDEBAR_EVENT, VIEW_TYPE_TASKS } from "../constants";
 import TaskPanel from "../task-tracker/TaskPanel.svelte";
 import { get } from "svelte/store";
 import { tRaw } from "../i18n";
-import { selectedDate, projects, taskFilter, activeTab, removeProject, saveProjects } from "../task-tracker/stores";
+import { selectedDate, isSelectedDateInitialized, projects, taskFilter, activeTab, removeProject, saveProjects } from "../task-tracker/stores";
 import type { IProject } from "../task-tracker/types";
 import { flattenProjects, moveProject, visibleRows } from "../task-tracker/projectTree";
 import { ProjectFormModal, DeleteConfirmModal } from "../task-tracker/ProjectModal";
@@ -66,7 +66,9 @@ export default class TaskView extends ItemView {
     this.contentEl.addClass("task-view");
     markViewEnter(this.contentEl);
 
-    selectedDate.set(getDateUID(momentFn(), "day"));
+    if (!isSelectedDateInitialized()) {
+      selectedDate.set(getDateUID(momentFn(), "day"));
+    }
 
     // Единый переключатель Tasks / Kanban / Schedule / Habits
     createViewSwitcher(this.contentEl, "tasks", this.leaf);

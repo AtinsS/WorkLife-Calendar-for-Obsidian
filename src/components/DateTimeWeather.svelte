@@ -3,6 +3,7 @@
   import { get } from "svelte/store";
   import { t } from "../i18n";
   import { tasks } from "../task-tracker/stores";
+  import { sameCalendarDayUID } from "../task-tracker/freeSlot";
   import { habits, habitLogs, toggleHabitCompletion } from "../habit-tracker/stores";
   import { settings } from "../ui/stores";
   import { financeData } from "../finance/storage";
@@ -176,7 +177,7 @@
     const todayUID = getDateUID(moment(), "day");
     const all = get(tasks);
     const todayTasks = all
-      .filter((t) => t.dateUID === todayUID)
+      .filter((t) => sameCalendarDayUID(t.dateUID, todayUID))
       .sort((a, b) => {
         if (a.scheduledTime && b.scheduledTime) return a.scheduledTime.localeCompare(b.scheduledTime);
         if (a.scheduledTime) return -1;

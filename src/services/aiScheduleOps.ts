@@ -4,6 +4,7 @@ import {
   addTask,
   projects as projectsStore,
   removeTask,
+  revealAiCreatedTasks,
   tasks as tasksStore,
   updateTask,
   updateTaskStatus,
@@ -510,6 +511,7 @@ export function applyScheduleOps(operations: ScheduleOp[]): ApplyOpsResult {
               : undefined,
         });
         map.set(created.id, created);
+        revealAiCreatedTasks([created]);
         applied += 1;
         break;
       }

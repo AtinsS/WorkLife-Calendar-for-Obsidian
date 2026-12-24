@@ -1,13 +1,22 @@
+import { requestUrl } from "obsidian";
 import {
   analyzeModelInternetSupport,
   buildSearchPlanPrompt,
   buildSearchQuery,
+  clearWebSearchCache,
+  extractDirectProbeUrlFromQuery,
   extractKeywords,
   formatSearchContext,
+  parseBingHtml,
   parseDdgHtml,
   parseDdgLite,
   parseSearchPlan,
+  parseSiteSearchQuery,
+  searchWeb,
+  simplifySearchQuery,
 } from "../webSearch";
+
+const requestUrlMock = requestUrl as unknown as jest.Mock;
 
 describe("analyzeModelInternetSupport", () => {
   it("marks Ollama models as plugin-side (no native browsing)", () => {
@@ -200,5 +209,103 @@ describe("buildSearchPlanPrompt", () => {
   it("marks missing context as (none)", () => {
     const prompt = buildSearchPlanPrompt("привет");
     expect(prompt).toContain("(none)");
+  });
+});
+
+describe("resilient web_search (site: MediaWiki, cache, optional APIs)", () => {
+  beforeEach(() => {
+    requestUrlMock.mockReset();
+    clearWebSearchCache();
+  });
+
+  it("parses site: queries and simplifies complex boolean/site queries", () => {
+    expect(parseSiteSearchQuery('site:terraria.wiki.gg/ru/wiki/ "Зенит" ИЛИ "Калейдоскоп"')).toEqual({
+      wikiBase: "https://terraria.wiki.gg/ru",
+      terms: ["Зенит", "Калейдоскоп"],
+      hostOnlyQuery: 'site:terraria.wiki.gg "Зенит" ИЛИ "Калейдоскоп"',
+    });
+    expect(simplifySearchQuery('site:terraria.wiki.gg/ru/wiki/ "Обсидиановая броня" ИЛИ Паучья')).toBe(
+      "Обсидиановая броня Паучья",
+    );
+  });
+
+  it("queries MediaWiki directly when a search uses site:<wiki>/wiki/ and caches the result", async () => {
+    requestUrlMock.mockResolvedValueOnce({
+      status: 200,
+      text: "",
+      json: {
+        query: {
+          search: [
+            { title: "Зенит", snippet: "<span class=\"searchmatch\">Зенит</span> — меч" },
+          ],
+        },
+      },
+    });
+
+    const first = await searchWeb("site:terraria.wiki.gg/ru/wiki/ Зенит", 5, undefined, {});
+    expect(first.ok).toBe(true);
+    expect(first.source).toBe("site-mediawiki");
+    expect(first.results[0]).toEqual({
+      title: "Зенит",
+      url: "https://terraria.wiki.gg/ru/wiki/%D0%97%D0%B5%D0%BD%D0%B8%D1%82",
+      snippet: "Зенит — меч",
+    });
+
+    // Second identical query hits session cache with zero new HTTP requests.
+    const second = await searchWeb("site:terraria.wiki.gg/ru/wiki/ Зенит", 5, undefined, {});
+    expect(second.ok).toBe(true);
+    expect(second.source).toContain("cached");
+    expect(requestUrlMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("prefers configured Brave API key ahead of DuckDuckGo", async () => {
+    requestUrlMock.mockResolvedValueOnce({
+      status: 200,
+      text: "",
+      json: {
+        web: {
+          results: [
+            { title: "Terraria Wiki", url: "https://terraria.wiki.gg/ru/wiki/Зенит", description: "Описание Зенита" },
+          ],
+        },
+      },
+    });
+
+    const res = await searchWeb("Зенит террария", 5, undefined, { braveSearchApiKey: "BSA-test" });
+    expect(res.ok).toBe(true);
+    expect(res.source).toBe("brave");
+    expect(res.results[0].url).toBe("https://terraria.wiki.gg/ru/wiki/Зенит");
+  });
+
+  it("parses Bing HTML results (decoding /ck/a base64url links and filtering site: hosts)", () => {
+    const targetB64 = Buffer.from("https://skillbox.ru/career").toString("base64url");
+    const otherB64 = Buffer.from("https://other.org/x").toString("base64url");
+    const bingHtml = `
+      <ol id="b_results">
+        <li class="b_algo">
+          <h2><a href="https://www.bing.com/ck/a?u=a1${targetB64}&amp;ntb=1">Skillbox Career</a></h2>
+          <div class="b_caption"><p>Вакансии и стажировки Skillbox</p></div>
+        </li>
+        <li class="b_algo">
+          <h2><a href="https://www.bing.com/ck/a?u=a1${otherB64}&amp;ntb=1">Other</a></h2>
+          <div class="b_caption"><p>Unrelated site</p></div>
+        </li>
+      </ol>`;
+
+    const all = parseBingHtml(bingHtml, 5);
+    expect(all).toHaveLength(2);
+    expect(all[0]).toEqual({
+      title: "Skillbox Career",
+      url: "https://skillbox.ru/career",
+      snippet: "Вакансии и стажировки Skillbox",
+    });
+
+    const scoped = parseBingHtml(bingHtml, 5, "skillbox.ru");
+    expect(scoped).toHaveLength(1);
+    expect(scoped[0].url).toBe("https://skillbox.ru/career");
+
+    expect(extractDirectProbeUrlFromQuery("site:jobs.friend.work/skillbox")).toBe(
+      "https://jobs.friend.work/skillbox",
+    );
   });
 });

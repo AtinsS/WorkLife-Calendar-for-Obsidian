@@ -635,7 +635,7 @@ export async function retrieveVaultContext(opts: {
 
   const exclude = new Set(opts.excludePaths ?? []);
   const limit = Math.max(1, Math.min(5, opts.limit ?? 3));
-  const maxChars = Math.max(200, Math.min(4000, opts.maxCharsPerNote ?? 1200));
+  const maxChars = Math.max(200, Math.min(8000, opts.maxCharsPerNote ?? 4000));
 
   let hits = await rankNotes(
     opts.files.filter((f) => !exclude.has(f.path)),
@@ -661,17 +661,22 @@ export async function retrieveVaultContext(opts: {
     }
     // Prefer a window around the best snippet line; fall back to the head.
     let excerpt = text.trim();
+    let truncated = false;
     if (h.snippetLine && h.snippetLine > 1) {
       const lines = text.split(/\r?\n/);
       const center = Math.max(0, Math.min(lines.length - 1, h.snippetLine - 1));
       const lo = Math.max(0, center - 3);
-      const hi = Math.min(lines.length, center + 8);
+      const hi = Math.min(lines.length, center + 12);
       excerpt = lines.slice(lo, hi).join("\n").trim();
+      if (lo > 0 || hi < lines.length) truncated = true;
     } else {
+      if (text.length > maxChars) truncated = true;
       excerpt = text.slice(0, maxChars);
     }
     if (excerpt.length > maxChars) {
-      excerpt = `${excerpt.slice(0, maxChars).trimEnd()}\n…`;
+      excerpt = `${excerpt.slice(0, maxChars).trimEnd()}\n…[truncated — use read_note with offset/heading if you need more]`;
+    } else if (truncated) {
+      excerpt = `${excerpt}\n…[excerpt — use read_note for the full note or other sections]`;
     }
     notes.push({
       path: h.path,

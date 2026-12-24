@@ -2,6 +2,7 @@ import {
   parseAiQuickTasks,
   normalizeAiTime,
   normalizeAiDate,
+  parseFlexibleAiDate,
   normalizeAiMinutes,
   normalizeAiRate,
   normalizeAiPaymentType,
@@ -212,6 +213,21 @@ describe("normalizeAiTime / normalizeAiDate / normalizeAiMinutes", () => {
     expect(normalizeAiMinutes(0)).toBeNull();
     expect(normalizeAiMinutes(-5)).toBeNull();
     expect(normalizeAiMinutes(60 * 24 * 30)).toBe(60 * 24 * 14);
+  });
+
+  it("parses flexible AI dates (timestamps, day-UID, DD.MM, relative RU/EN)", () => {
+    const ref = new Date(2026, 11, 24, 12, 0, 0); // Thu 2026-12-24
+    expect(parseFlexibleAiDate("2026-12-25T10:00:00+03:00", ref)).toBe("2026-12-25");
+    expect(parseFlexibleAiDate("day-2026-12-26", ref)).toBe("2026-12-26");
+    expect(parseFlexibleAiDate("25.12.2026", ref)).toBe("2026-12-25");
+    expect(parseFlexibleAiDate("28.12", ref)).toBe("2026-12-28");
+    expect(parseFlexibleAiDate("сегодня", ref)).toBe("2026-12-24");
+    expect(parseFlexibleAiDate("завтра", ref)).toBe("2026-12-25");
+    expect(parseFlexibleAiDate("послезавтра", ref)).toBe("2026-12-26");
+    expect(parseFlexibleAiDate("через 3 дня", ref)).toBe("2026-12-27");
+    expect(parseFlexibleAiDate("в пятницу", ref)).toBe("2026-12-25");
+    expect(parseFlexibleAiDate("tomorrow", ref)).toBe("2026-12-25");
+    expect(parseFlexibleAiDate("invalid", ref)).toBeNull();
   });
 });
 

@@ -67,6 +67,17 @@ export function dateStrFromUID(dateUID: string | null | undefined): string | nul
   return m ? m[1] : null;
 }
 
+/** True when two dateUID values refer to the same calendar day ("YYYY-MM-DD"), ignoring time/TZ suffix. */
+export function sameCalendarDayUID(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  const da = dateStrFromUID(a);
+  const db = dateStrFromUID(b);
+  if (da && db) return da === db;
+  return (a || "") === (b || "");
+}
+
 function slotEnd(start: number, t: BusySlot): number {
   const end = parseHHMM(t.endTime);
   if (end !== null && end > start) return end;

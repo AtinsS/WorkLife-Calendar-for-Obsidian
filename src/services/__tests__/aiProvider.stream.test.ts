@@ -432,3 +432,59 @@ describe("streamAiChat — abort and fallback", () => {
     expect(requestUrl).not.toHaveBeenCalled();
   });
 });
+
+describe("streamAiChat — metadata & JSON response", () => {
+  it("reports reasoning, finishReason and reasoningDetails via onMeta on OpenAI-compatible SSE", async () => {
+    mockFetch(
+      [
+        JSON.stringify({ choices: [{ delta: { reasoning_content: "Step 1. " } }] }),
+        JSON.stringify({ choices: [{ delta: { reasoning_content: "Step 2." } }] }),
+        JSON.stringify({
+          choices: [{ delta: { content: "Done." }, finish_reason: "length" }],
+        }),
+        "[DONE]",
+      ],
+      { sse: true },
+    );
+    let meta: unknown;
+    const out = await streamAiChat(lmstudio, "mimo-v2.6-pro", [{ role: "user", content: "hi" }], {
+      think: true,
+      onMeta: (m) => {
+        meta = m;
+      },
+    });
+    expect(out).toBe("Done.");
+    expect(meta).toEqual({
+      reasoning: "Step 1. Step 2.",
+      finishReason: "length",
+      reasoningDetails: undefined,
+    });
+  });
+
+  it("parses a non-streaming application/json response even when resp.body exists", async () => {
+    const win = window as unknown as { fetch?: unknown };
+    win.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: (k: string) => (k.toLowerCase() === "content-type" ? "application/json" : null) },
+      body: { getReader: () => ({ read: () => Promise.resolve({ done: true }) }) },
+      json: () =>
+        Promise.resolve({
+          choices: [
+            {
+              message: { content: "JSON answer", reasoning_content: "brief" },
+              finish_reason: "stop",
+            },
+          ],
+        }),
+    });
+    let meta: unknown;
+    const out = await streamAiChat(lmstudio, "mimo-v2.6-pro", [{ role: "user", content: "hi" }], {
+      onMeta: (m) => {
+        meta = m;
+      },
+    });
+    expect(out).toBe("JSON answer");
+    expect(meta).toMatchObject({ reasoning: "brief", finishReason: "stop" });
+  });
+});

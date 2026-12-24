@@ -206,6 +206,107 @@ export function normalizeAiDate(raw: unknown): string | null {
   return `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 }
 
+function fmtLocalIsoDate(d: Date): string {
+  return `${String(d.getFullYear()).padStart(4, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function validIsoDate(y: number, mo: number, d: number): string | null {
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+  return fmtLocalIsoDate(dt);
+}
+
+const WEEKDAY_ALIASES: Array<{ dow: number; words: string[] }> = [
+  { dow: 1, words: ["понедельник", "пн", "monday", "mon"] },
+  { dow: 2, words: ["вторник", "вт", "tuesday", "tue"] },
+  { dow: 3, words: ["среда", "среду", "ср", "wednesday", "wed"] },
+  { dow: 4, words: ["четверг", "чт", "thursday", "thu"] },
+  { dow: 5, words: ["пятница", "пятницу", "пт", "friday", "fri"] },
+  { dow: 6, words: ["суббота", "субботу", "сб", "saturday", "sat"] },
+  { dow: 0, words: ["воскресенье", "вс", "sunday", "sun"] },
+];
+
+/**
+ * Lenient date parser for AI chat tool arguments (`create_task`, `update_task`, `list_tasks`).
+ * Accepts ISO dates, ISO timestamps, `day-YYYY-MM-DD...`, `DD.MM.YYYY` / `DD.MM`,
+ * and Russian / English relative expressions (`сегодня`, `завтра`, `послезавтра`, `через 3 дня`, `в пятницу`).
+ */
+export function parseFlexibleAiDate(raw: unknown, now: Date = new Date()): string | null {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (!s) return null;
+
+  const direct = normalizeAiDate(s);
+  if (direct) return direct;
+
+  // Handle "day-YYYY-MM-DD..." or "YYYY-MM-DDTHH:MM..." / "YYYY-MM-DD ..."
+  const embeddedIso = /(?:^|day-)(\d{4}-\d{2}-\d{2})(?:$|[T\s])/.exec(s);
+  if (embeddedIso) {
+    const norm = normalizeAiDate(embeddedIso[1]);
+    if (norm) return norm;
+  }
+
+  // Handle "DD.MM.YYYY" or "DD.MM"
+  const dotFull = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec(s);
+  if (dotFull) {
+    return validIsoDate(parseInt(dotFull[3], 10), parseInt(dotFull[2], 10), parseInt(dotFull[1], 10));
+  }
+  const dotShort = /^(\d{1,2})\.(\d{1,2})\.?$/.exec(s);
+  if (dotShort) {
+    return validIsoDate(now.getFullYear(), parseInt(dotShort[2], 10), parseInt(dotShort[1], 10));
+  }
+
+  const lower = s.toLowerCase().replace(/\s+/g, " ").trim();
+  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+  if (/^(?:сегодня|today)$/.test(lower)) return fmtLocalIsoDate(base);
+  if (/^(?:завтра|tomorrow)$/.test(lower)) {
+    const d = new Date(base);
+    d.setDate(d.getDate() + 1);
+    return fmtLocalIsoDate(d);
+  }
+  if (/^(?:послезавтра|day after tomorrow)$/.test(lower)) {
+    const d = new Date(base);
+    d.setDate(d.getDate() + 2);
+    return fmtLocalIsoDate(d);
+  }
+  if (/^(?:вчера|yesterday)$/.test(lower)) {
+    const d = new Date(base);
+    d.setDate(d.getDate() - 1);
+    return fmtLocalIsoDate(d);
+  }
+
+  const plusDays = /^(?:через\s+)?(\+?)(\d{1,3})\s*(?:дн(?:я|ей|ь)?\.?|days?(?:\s+later)?)$/.exec(lower);
+  if (plusDays) {
+    const n = parseInt(plusDays[2], 10);
+    if (Number.isFinite(n) && n >= 0 && n <= 365) {
+      const d = new Date(base);
+      d.setDate(d.getDate() + n);
+      return fmtLocalIsoDate(d);
+    }
+  }
+
+  // Weekday expressions: "в пятницу", "в следующий понедельник", "next friday", "пт"
+  const nextWord = /^(?:в\s+|во\s+|на\s+)?(следующ(?:ий|ую|ее)\s+|next\s+)?([а-яёa-z]+)$/i.exec(lower);
+  if (nextWord) {
+    const isNextWeek = Boolean(nextWord[1]);
+    const token = nextWord[2].toLowerCase();
+    for (const entry of WEEKDAY_ALIASES) {
+      if (!entry.words.includes(token)) continue;
+      const curDow = base.getDay();
+      let delta = (entry.dow - curDow + 7) % 7;
+      if (delta === 0 && isNextWeek) delta = 7;
+      else if (isNextWeek && delta > 0 && delta <= 6) delta += 7;
+      const d = new Date(base);
+      d.setDate(d.getDate() + delta);
+      return fmtLocalIsoDate(d);
+    }
+  }
+
+  return null;
+}
+
 export function normalizeAiMinutes(raw: unknown): number | null {
   const n = typeof raw === "string" ? parseInt(raw, 10) : typeof raw === "number" ? raw : NaN;
   if (!Number.isFinite(n) || n <= 0) return null;

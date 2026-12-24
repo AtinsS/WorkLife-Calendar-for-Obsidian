@@ -10,6 +10,7 @@ import {
   projects as projectsStore,
   removeChecklistItem,
   removeTask,
+  revealAiCreatedTasks,
   tasks as tasksStore,
   timeLogs as timeLogsStore,
   toggleChecklistItem,
@@ -39,23 +40,80 @@ import {
 } from "./customEvents";
 import type { AiToolCall, AiToolDefinition } from "./aiProvider";
 import { extractDateFromUID, fmtDate, setDateUID } from "./aiScheduleOps";
-import { normalizeAiDate, normalizeAiMinutes, normalizeAiTime } from "./aiQuickAdd";
-import { searchWeb, formatSearchContext } from "./webSearch";
-import { fetchPageText, isFetchablePageUrl } from "./pageFetch";
+import { normalizeAiDate, normalizeAiMinutes, normalizeAiTime, parseFlexibleAiDate } from "./aiQuickAdd";
+import { searchWeb, formatSearchContext, type WebSearchResult } from "./webSearch";
+import {
+  fetchPageText,
+  followPageLinks,
+  isFetchablePageUrl,
+  resolveMediaWikiTitles,
+  withTimeout,
+} from "./pageFetch";
 import { formatRankedHits, rankNotes, rankPassages, formatPassageHits } from "./vaultSearch";
+import { computeLineDiffStats, verifyMarkdownNoteIntegrity } from "./noteEditVerify";
+import {
+  analyzeGenericDataset,
+  analyzeJobDataset,
+  buildDeterministicAnalysisReport,
+  cacheAnalyzedDataset,
+  detectSourceDiscrepancies,
+  extractDatasetFromJson,
+  getCachedAnalyzedDataset,
+  isJobRecord,
+  type AnalyzeAction,
+  type DataRecord,
+  type SourceExcerpt,
+} from "./aiDataAnalysis";
 
-const MAX_TOOL_OUTPUT = 6000;
-const MAX_NOTE_CHARS = 4000;
+const MAX_TOOL_OUTPUT = 16000;
+const MAX_FETCH_OUTPUT = 24000;
+const MAX_NOTE_CHARS = 16000;
 const MAX_SEARCH_RESULTS = 10;
 const MAX_EXTRACT_CREATE = 20;
 const MAX_SUBTASKS = 12;
+
+export interface NoteEditRecord {
+  path: string;
+  action: "created" | "edited" | "appended";
+  added: number;
+  removed: number;
+  warnings: string[];
+  /** Undo closure for this specific file edit. */
+  undo?: () => void | Promise<void>;
+}
+
+export interface PendingNoteEdit {
+  path: string;
+  action: "created" | "edited" | "appended";
+  nextContent: string;
+  /** Previous content (undefined if note does not exist yet). */
+  prevContent?: string;
+  added: number;
+  removed: number;
+  warnings: string[];
+  /** Short human-readable summary of the change (for the Plan → Apply card). */
+  preview: string;
+}
+
+export interface ChatToolExecOptions {
+  /** When true, note-write tools compute diffs & integrity warnings without modifying the vault. */
+  dryRunNoteEdits?: boolean;
+  /** Per-turn buffer so multiple planned edits to the same note stack cleanly. */
+  pendingEditsBuffer?: Map<string, PendingNoteEdit>;
+}
 
 /** Result fed back to the model; `notice` is the short localized toast for the user. */
 interface ChatToolResult {
   output: string;
   notice?: string;
+  /** Compact one-line summary shown in the chat tool activity log. */
+  summary?: string;
   /** Inverse of a write tool — chat Undo reverts the whole last tool batch. */
   undo?: () => void | Promise<void>;
+  /** Structured summary of a live note write (for diff display, clickable links & per-message undo). */
+  noteEdit?: NoteEditRecord;
+  /** Proposed unapplied note write when Plan → Apply mode is active. */
+  pendingEdit?: PendingNoteEdit;
 }
 
 const TASK_STATUS_VALUES: TaskStatus[] = ["todo", "progress", "done", "paused", "failed"];
@@ -94,10 +152,32 @@ function projectNameOf(id: string | null | undefined): string | null {
   return get(projectsStore).find((p) => p.id === id)?.name ?? null;
 }
 
+function stripProjectDecorations(name: string): string {
+  return name
+    .replace(/^[^\p{L}\p{N}]+/gu, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
 function resolveProjectId(name: string): string | null {
   const q = name.trim().toLowerCase();
   if (!q) return null;
-  return get(projectsStore).find((p) => p.name.toLowerCase() === q)?.id ?? null;
+  const all = get(projectsStore);
+  const exactId = all.find((p) => p.id.toLowerCase() === q);
+  if (exactId) return exactId.id;
+  const exactName = all.find((p) => p.name.toLowerCase() === q);
+  if (exactName) return exactName.id;
+  const cleanQ = stripProjectDecorations(q);
+  if (!cleanQ) return null;
+  const cleanExact = all.filter((p) => stripProjectDecorations(p.name) === cleanQ);
+  if (cleanExact.length === 1) return cleanExact[0].id;
+  const partial = all.filter((p) => {
+    const cleanP = stripProjectDecorations(p.name);
+    return cleanP.includes(cleanQ) || cleanQ.includes(cleanP);
+  });
+  if (partial.length === 1) return partial[0].id;
+  return null;
 }
 
 /** Resolve a task by exact id, exact title, then unique title substring. */
@@ -178,155 +258,210 @@ function dayLoads(dateFrom: string, dateTo: string): DayLoad[] {
  * Tools the chat model may call (function-calling). Descriptions are English on
  * purpose — they steer the model; user-facing text is localized separately.
  */
+export type PlanStepStatus = "pending" | "in_progress" | "done" | "skipped";
+
+export interface ChatPlanStepToolRef {
+  name: string;
+  target?: string;
+  summary?: string;
+}
+
+export interface ChatPlanStep {
+  id: string;
+  title: string;
+  status: PlanStepStatus;
+  /** What this step is doing / will do (concrete action, e.g. which note, query, or URL). */
+  action?: string;
+  /** What was actually accomplished once this step is done (concrete outcome / findings). */
+  result?: string;
+  /** Legacy/fallback step detail (kept for backward compatibility with stored chats). */
+  detail?: string;
+  /** Tool calls captured while this step was active (live during a turn and persisted with replies). */
+  tools?: ChatPlanStepToolRef[];
+}
+
+const PLAN_STATUSES = new Set<PlanStepStatus>(["pending", "in_progress", "done", "skipped"]);
+
+function cleanPlanText(v: unknown, maxLen = 240): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const cleaned = v.replace(/\s+/g, " ").trim().slice(0, maxLen);
+  return cleaned || undefined;
+}
+
+/** Normalize raw `update_plan` arguments into clean, bounded step items (max 8). */
+export function normalizePlanSteps(raw: unknown): ChatPlanStep[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ChatPlanStep[] = [];
+  for (let i = 0; i < raw.length && out.length < 8; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== "object") continue;
+    const o = item as {
+      id?: unknown;
+      title?: unknown;
+      status?: unknown;
+      action?: unknown;
+      doing?: unknown;
+      result?: unknown;
+      done?: unknown;
+      summary?: unknown;
+      detail?: unknown;
+    };
+    const title = typeof o.title === "string" ? o.title.replace(/\s+/g, " ").trim().slice(0, 80) : "";
+    if (!title) continue;
+    const rawStatus = typeof o.status === "string" ? o.status.trim().toLowerCase() : "";
+    const status: PlanStepStatus = PLAN_STATUSES.has(rawStatus as PlanStepStatus)
+      ? (rawStatus as PlanStepStatus)
+      : "pending";
+    const id =
+      typeof o.id === "string" && o.id.trim() ? o.id.trim().slice(0, 24) : `s${out.length + 1}`;
+    const detail = cleanPlanText(o.detail, 240);
+    const action = cleanPlanText(o.action ?? o.doing, 240);
+    const result = cleanPlanText(o.result ?? o.done ?? o.summary, 260);
+    out.push({
+      id,
+      title,
+      status,
+      ...(action ? { action } : {}),
+      ...(result ? { result } : {}),
+      ...(detail ? { detail } : {}),
+    });
+  }
+  return out;
+}
+
+export const UPDATE_PLAN_DEFINITION: AiToolDefinition = {
+  name: "update_plan",
+  description:
+    "Show/update a 2–6 step plan in UI for multi-step work (skip for simple 1-step queries). Update status pending→in_progress→done; fill `action` (what step is doing) and `result` (factual outcome once done).",
+  parameters: {
+    type: "object",
+    properties: {
+      steps: {
+        type: "array",
+        description: "2–6 concise steps in user's language",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string", description: "Short id, e.g. '1'" },
+            title: { type: "string", description: "Short step title (3–8 words)" },
+            status: { type: "string", enum: ["pending", "in_progress", "done", "skipped"] },
+            action: { type: "string", description: "What this step is doing / will do" },
+            result: { type: "string", description: "Factual outcome when status=done" },
+            detail: { type: "string", description: "Optional extra detail" },
+          },
+          required: ["title", "status", "action"],
+        },
+      },
+    },
+    required: ["steps"],
+  },
+};
+
 export const CHAT_TOOLS: AiToolDefinition[] = [
   {
     name: "create_task",
     description:
-      "Create a task in the user's task tracker / calendar. Call when the user asks to add, schedule or plan something. Today is injected in the system prompt; use YYYY-MM-DD for the date field.",
+      "Create a tracker/calendar task. date: YYYY-MM-DD or relative ('tomorrow'/'завтра'); omit for today. undated:true for Inbox task without date.",
     parameters: {
       type: "object",
       properties: {
-        title: { type: "string", description: "Short task title" },
-        date: {
-          type: "string",
-          description: "Due date YYYY-MM-DD. Omit for today.",
-        },
-        scheduledTime: { type: "string", description: "Start time HH:MM (24h), optional" },
-        endTime: { type: "string", description: "End time HH:MM (24h), optional" },
-        estimatedMinutes: { type: "number", description: "Estimated duration in minutes, optional" },
-        priority: { type: "string", enum: ["low", "medium", "high"], description: "Default medium" },
-        description: { type: "string", description: "Longer task description, optional" },
-        project: { type: "string", description: "Existing project name, optional" },
+        title: { type: "string" },
+        date: { type: "string", description: "YYYY-MM-DD or relative; omit for today" },
+        undated: { type: "boolean", description: "Undated Inbox task" },
+        scheduledTime: { type: "string", description: "HH:MM" },
+        endTime: { type: "string", description: "HH:MM" },
+        estimatedMinutes: { type: "number" },
+        deadline: { type: "string", description: "YYYY-MM-DD" },
+        deadlineTime: { type: "string", description: "HH:MM" },
+        priority: { type: "string", enum: ["low", "medium", "high"] },
+        description: { type: "string" },
+        project: { type: "string", description: "Project name or id" },
       },
       required: ["title"],
     },
   },
   {
     name: "list_tasks",
-    description:
-      "List tasks from the task tracker. Use before scheduling to see what is already planned, or when the user asks what is on a day. Returns one line per task with its id.",
+    description: "List tasks with ids, optionally filtered by date range, status, project, or title substring.",
     parameters: {
       type: "object",
       properties: {
-        dateFrom: { type: "string", description: "YYYY-MM-DD inclusive, optional" },
-        dateTo: { type: "string", description: "YYYY-MM-DD inclusive, optional" },
-        status: {
-          type: "string",
-          enum: ["todo", "progress", "done", "paused", "failed"],
-          description: "Filter by status, optional",
-        },
-        project: { type: "string", description: "Filter by project name, optional" },
-        query: { type: "string", description: "Case-insensitive title substring, optional" },
-        limit: { type: "number", description: "Max rows, default 30" },
+        dateFrom: { type: "string", description: "YYYY-MM-DD" },
+        dateTo: { type: "string", description: "YYYY-MM-DD" },
+        status: { type: "string", enum: ["todo", "progress", "done", "paused", "failed"] },
+        project: { type: "string" },
+        query: { type: "string" },
+        limit: { type: "number", description: "Default 30" },
       },
       required: [],
     },
   },
   {
     name: "update_task",
-    description:
-      "Update an existing task: move its date, change time, status, priority, title, project or description. taskId accepts the exact id from list_tasks, or a unique title. Prefer this over creating a duplicate task.",
+    description: "Update an existing task by id or unique title. Pass '' or 'none' to clear date/time/project.",
     parameters: {
       type: "object",
       properties: {
         taskId: { type: "string", description: "Task id or unique title" },
-        title: { type: "string", description: "New title" },
-        status: {
-          type: "string",
-          enum: ["todo", "progress", "done", "paused", "failed"],
-          description: "New status",
-        },
-        date: {
-          type: "string",
-          description: 'New date YYYY-MM-DD. Pass "" or "none" (or null) to clear the date.',
-        },
-        scheduledTime: {
-          type: "string",
-          description: 'New start time HH:MM. Pass "" or "none" to clear the time.',
-        },
-        endTime: {
-          type: "string",
-          description: 'New end time HH:MM. Pass "" or "none" to clear.',
-        },
+        title: { type: "string" },
+        status: { type: "string", enum: ["todo", "progress", "done", "paused", "failed"] },
+        date: { type: "string", description: "YYYY-MM-DD or 'none'" },
+        scheduledTime: { type: "string", description: "HH:MM or 'none'" },
+        endTime: { type: "string", description: "HH:MM or 'none'" },
         priority: { type: "string", enum: ["low", "medium", "high"] },
-        estimatedMinutes: {
-          type: "number",
-          description: 'New estimate in minutes. Pass "" or "none" to clear.',
-        },
-        description: { type: "string", description: "New description" },
-        project: { type: "string", description: "Existing project name, or empty string to clear" },
+        estimatedMinutes: { type: "number" },
+        description: { type: "string" },
+        project: { type: "string" },
       },
       required: ["taskId"],
     },
   },
   {
     name: "delete_task",
-    description:
-      "Permanently delete a task. DESTRUCTIVE — call only when the user explicitly asked to delete, and pass confirm:true. Do not use for completing a task (use update_task status=done).",
+    description: "Delete a task permanently. Requires explicit user request and confirm:true.",
     parameters: {
       type: "object",
       properties: {
-        taskId: { type: "string", description: "Task id or unique title" },
-        confirm: {
-          type: "boolean",
-          description: "Must be true. The call fails when the user did not confirm deletion.",
-        },
+        taskId: { type: "string" },
+        confirm: { type: "boolean", description: "Must be true" },
       },
       required: ["taskId", "confirm"],
     },
   },
   {
     name: "list_projects",
-    description:
-      "List task-tracker projects (id, name, folder). Use before create_task/update_task when the user mentions a project, so you pass an existing name.",
+    description: "List task-tracker projects (id, name, folder).",
     parameters: {
       type: "object",
-      properties: {
-        includeArchived: { type: "boolean", description: "Include archived projects, default false" },
-      },
+      properties: { includeArchived: { type: "boolean" } },
       required: [],
     },
   },
   {
     name: "get_day_load",
-    description:
-      "Show calendar load for a date range: busy blocks and booked hours per day. Use before scheduling so you do not double-book. Prefer this over guessing free time.",
+    description: "Show busy blocks and booked hours per day in a date range.",
     parameters: {
       type: "object",
       properties: {
-        dateFrom: { type: "string", description: "YYYY-MM-DD inclusive" },
-        dateTo: { type: "string", description: "YYYY-MM-DD inclusive. Omit to match dateFrom." },
+        dateFrom: { type: "string", description: "YYYY-MM-DD" },
+        dateTo: { type: "string", description: "YYYY-MM-DD" },
       },
       required: ["dateFrom"],
     },
   },
   {
     name: "search_kanban",
-    description:
-      "Search tasks on kanban boards by text, board, column, status or date. Shows which board/column each task is on. Use when the user asks about the board, a column (todo/done/…), or to find a card. Omit query to list matching cards; omit board to search every project board.",
+    description: "Search kanban board cards by text, board, column, status, or date.",
     parameters: {
       type: "object",
       properties: {
-        query: {
-          type: "string",
-          description: "Case-insensitive title/description substring. Omit to list without text filter.",
-        },
-        board: {
-          type: "string",
-          description: "Board name, project name or board id. Omit for all project boards.",
-        },
-        column: {
-          type: "string",
-          description: "Column title (e.g. 'In progress', 'Done') or status name",
-        },
-        status: {
-          type: "string",
-          enum: ["todo", "progress", "done", "paused", "failed"],
-          description: "Filter by task status, optional",
-        },
-        dateFrom: { type: "string", description: "YYYY-MM-DD inclusive, optional" },
-        dateTo: { type: "string", description: "YYYY-MM-DD inclusive, optional" },
-        limit: { type: "number", description: "Max rows, default 40" },
+        query: { type: "string" },
+        board: { type: "string" },
+        column: { type: "string" },
+        status: { type: "string", enum: ["todo", "progress", "done", "paused", "failed"] },
+        dateFrom: { type: "string", description: "YYYY-MM-DD" },
+        dateTo: { type: "string", description: "YYYY-MM-DD" },
+        limit: { type: "number", description: "Default 40" },
       },
       required: [],
     },
@@ -334,476 +469,374 @@ export const CHAT_TOOLS: AiToolDefinition[] = [
   {
     name: "create_workout_plan",
     description:
-      "Run the workout questionnaire and materialize a training plan as recurring calendar tasks. INTERVIEW the user first for any missing answers (goal, level, location, training weekdays, session minutes, equipment, limitations). Call only when the questionnaire is complete (or the user says to use defaults). Creates one weekly task series per training day with exercises as a checklist.",
+      "Create recurring workout tasks from a questionnaire. Ask user for missing goal/level/location/daysOfWeek/sessionMinutes before calling.",
     parameters: {
       type: "object",
       properties: {
-        goal: {
-          type: "string",
-          enum: ["strength", "muscle", "weightloss", "endurance", "health", "flexibility"],
-          description: "Primary goal",
-        },
-        level: {
-          type: "string",
-          enum: ["beginner", "intermediate", "advanced"],
-          description: "Training experience",
-        },
-        location: {
-          type: "string",
-          enum: ["gym", "home", "outdoors"],
-          description: "Where the user trains",
-        },
-        daysOfWeek: {
-          type: "array",
-          items: { type: "number" },
-          description: "Training weekdays 0=Sun .. 6=Sat, e.g. [1,3,5]",
-        },
-        sessionMinutes: { type: "number", description: "Session length in minutes, e.g. 60" },
-        equipment: {
-          type: "string",
-          description: "Available equipment (free text). Empty/none = bodyweight only.",
-        },
-        limitations: {
-          type: "string",
-          description: "Injuries / contraindications. Empty if none.",
-        },
-        focusAreas: { type: "string", description: "Optional focus (glutes, back…)", },
-        age: { type: "number", description: "Optional age" },
-        weightKg: { type: "number", description: "Optional bodyweight in kg" },
-        gender: { type: "string", enum: ["male", "female"], description: "Optional" },
-        weeks: { type: "number", description: "Plan length in weeks, default 8" },
-        startDate: { type: "string", description: "Plan start YYYY-MM-DD, default today" },
-        project: { type: "string", description: "Existing project name, optional" },
-        scheduledTime: { type: "string", description: "Preferred session start HH:MM, optional" },
-        lang: { type: "string", enum: ["ru", "en"], description: "Exercise titles language, default en" },
+        goal: { type: "string", enum: ["strength", "muscle", "weightloss", "endurance", "health", "flexibility"] },
+        level: { type: "string", enum: ["beginner", "intermediate", "advanced"] },
+        location: { type: "string", enum: ["gym", "home", "outdoors"] },
+        daysOfWeek: { type: "array", items: { type: "number" }, description: "0=Sun..6=Sat, e.g. [1,3,5]" },
+        sessionMinutes: { type: "number" },
+        equipment: { type: "string" },
+        limitations: { type: "string" },
+        focusAreas: { type: "string" },
+        age: { type: "number" },
+        weightKg: { type: "number" },
+        gender: { type: "string", enum: ["male", "female"] },
+        weeks: { type: "number", description: "Default 8" },
+        startDate: { type: "string", description: "YYYY-MM-DD" },
+        project: { type: "string" },
+        scheduledTime: { type: "string", description: "HH:MM" },
+        lang: { type: "string", enum: ["ru", "en"] },
       },
       required: ["goal", "level", "location", "daysOfWeek", "sessionMinutes"],
     },
   },
   {
     name: "extract_tasks",
-    description:
-      "Extract actionable tasks from a markdown note (study plans, meeting notes, checklists). Creates tasks in the tracker when create=true (default). Returns every extracted title. Use when the user asks to turn a note into tasks.",
+    description: "Extract tasks from a markdown note; creates tracker tasks when create=true (default).",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Note path or unique title" },
-        startDate: {
-          type: "string",
-          description: "First day for relative dayIndex placement, YYYY-MM-DD. Default today.",
-        },
-        project: { type: "string", description: "Existing project name for created tasks, optional" },
-        create: {
-          type: "boolean",
-          description: "Create tasks in the tracker (default true). false = preview only.",
-        },
+        path: { type: "string" },
+        startDate: { type: "string", description: "YYYY-MM-DD, default today" },
+        project: { type: "string" },
+        create: { type: "boolean", description: "Default true; false=preview" },
       },
       required: ["path"],
     },
   },
   {
     name: "generate_subtasks",
-    description:
-      "Break a task into checklist subtasks and attach them to that task. Use when the user asks to split, decompose or plan steps for an existing task.",
+    description: "Split an existing task into checklist subtasks.",
     parameters: {
       type: "object",
-      properties: {
-        taskId: { type: "string", description: "Task id or unique title" },
-      },
+      properties: { taskId: { type: "string" } },
       required: ["taskId"],
     },
   },
   {
     name: "summarize_notes",
-    description:
-      "Generate a unified markdown summary of one or more notes (or every note in a folder). Returns the summary text. Use when the user asks for a summary/overview of notes.",
+    description: "Summarize one note, a folder, or provided notes.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Single note path, optional" },
-        folder: { type: "string", description: "Folder path to summarize (all .md inside), optional" },
-        style: {
-          type: "string",
-          enum: ["brief", "detailed", "bullets", "executive"],
-          description: "Summary style, default detailed",
-        },
+        path: { type: "string" },
+        folder: { type: "string" },
+        style: { type: "string", enum: ["brief", "detailed", "bullets", "executive"] },
       },
       required: [],
     },
   },
   {
     name: "search_notes",
-    description:
-      "Ranked search of the user's markdown notes. Scores title, headings and body (exact phrase > terms), returns best-first with section snippets. Follow up with read_note on a path for the full content.",
+    description: "Ranked search of vault markdown notes by title, heading, and body.",
     parameters: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Name or text to look for" },
-        folder: { type: "string", description: "Restrict search to this folder, optional" },
-        limit: { type: "number", description: "Max results, default 10" },
+        query: { type: "string" },
+        folder: { type: "string" },
+        limit: { type: "number", description: "Default 10" },
       },
       required: ["query"],
     },
   },
   {
     name: "read_note",
-    description:
-      "Read a markdown note from the vault. Accepts a full path from search_notes or a unique note title. Content is truncated if very long.",
+    description: "Read a vault note by path/title, optionally by startLine/endLine, offset, or heading.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Note path or unique title" },
+        path: { type: "string" },
+        startLine: { type: "number" },
+        endLine: { type: "number" },
+        offset: { type: "number" },
+        heading: { type: "string" },
+        maxChars: { type: "number", description: "Default 16000" },
       },
       required: ["path"],
     },
   },
   {
     name: "create_note",
-    description:
-      "Create a new markdown note in the vault, optionally inside a specific folder (the folder is created when missing). Use when the user asks to write something down as a note.",
+    description: "Create a new markdown note (creates missing folder).",
     parameters: {
       type: "object",
       properties: {
-        title: { type: "string", description: "Note title (file name without .md)" },
-        folder: {
-          type: "string",
-          description: "Vault folder path like 'Projects/Work'. Omit for the vault root.",
-        },
-        content: { type: "string", description: "Note body in markdown. Omit for an empty note." },
+        title: { type: "string", description: "File name without .md" },
+        folder: { type: "string" },
+        content: { type: "string" },
       },
       required: ["title"],
     },
   },
   {
     name: "append_note",
-    description:
-      "Append text to the end of an existing markdown note. Accepts a full path or a unique note title. Errors when the note does not exist — use create_note first.",
+    description: "Append markdown text to an existing note.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Note path or unique title" },
-        content: { type: "string", description: "Text to append (markdown)" },
+        path: { type: "string" },
+        content: { type: "string" },
       },
       required: ["path", "content"],
     },
   },
   {
     name: "edit_note",
-    description:
-      "Edit an existing markdown note. mode=replace overwrites the body (frontmatter kept unless overwritten separately), append/prepend add at end/start of body, mode=section replaces the body under a markdown heading until the next heading of same-or-higher level (creates the heading at the end if missing). Use read_note first when you need to preserve structure.",
+    description: "Edit a note: mode=replace|append|prepend|section (under `heading`).",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Note path or unique title" },
-        content: { type: "string", description: "Markdown content for the chosen mode" },
-        mode: {
-          type: "string",
-          enum: ["replace", "append", "prepend", "section"],
-          description: "How to apply content. Default replace.",
-        },
-        heading: {
-          type: "string",
-          description: "Heading text (without #). Required for mode=section.",
-        },
+        path: { type: "string" },
+        content: { type: "string" },
+        mode: { type: "string", enum: ["replace", "append", "prepend", "section"] },
+        heading: { type: "string", description: "Required for mode=section" },
       },
       required: ["path", "content"],
     },
   },
   {
-    name: "set_frontmatter",
-    description:
-      "Read or update YAML frontmatter properties of a note. Pass set for keys to add/overwrite (string, number, boolean or array) and remove for keys to delete. With neither set nor remove, returns the current properties.",
+    name: "replace_in_note",
+    description: "Apply up to 30 exact find/replace edits in a note without rewriting it.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Note path or unique title" },
-        set: {
-          type: "object",
-          description: "Properties to set, e.g. {status: \"open\", tags: [\"a\",\"b\"], rating: 5}",
-        },
-        remove: {
+        path: { type: "string" },
+        edits: {
           type: "array",
-          items: { type: "string" },
-          description: "Property names to delete",
+          items: {
+            type: "object",
+            properties: {
+              find: { type: "string" },
+              replace: { type: "string" },
+              all: { type: "boolean" },
+            },
+            required: ["find", "replace"],
+          },
         },
+      },
+      required: ["path", "edits"],
+    },
+  },
+  {
+    name: "set_frontmatter",
+    description: "Read or update YAML frontmatter properties (`set` / `remove`).",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        set: { type: "object" },
+        remove: { type: "array", items: { type: "string" } },
       },
       required: ["path"],
     },
   },
   {
     name: "delete_note",
-    description:
-      "Move a note to the system trash. Requires confirm:true from an explicit user request. Prefer edit_note to clear content when the user only wants a rewrite.",
+    description: "Move note to trash. Requires explicit user request and confirm:true.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Note path or unique title" },
-        confirm: {
-          type: "boolean",
-          description: "Must be true — only when the user explicitly asked to delete",
-        },
+        path: { type: "string" },
+        confirm: { type: "boolean", description: "Must be true" },
       },
       required: ["path", "confirm"],
     },
   },
   {
     name: "rename_move_note",
-    description:
-      "Rename a note or move it to another folder. newPath is the full vault path (extension optional). Updates wikilinks when the host supports it.",
+    description: "Rename or move a note to a new vault path.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Current note path or unique title" },
-        newPath: {
-          type: "string",
-          description: "New full path, e.g. 'Projects/Work/Roadmap.md' or 'Roadmap'",
-        },
+        path: { type: "string" },
+        newPath: { type: "string" },
       },
       required: ["path", "newPath"],
     },
   },
   {
     name: "list_folder",
-    description:
-      "List the vault folder tree (markdown notes and subfolders). Use to explore structure before search_notes or when the user asks what is in a folder.",
+    description: "List markdown files and subfolders in a vault folder.",
     parameters: {
       type: "object",
       properties: {
-        folder: {
-          type: "string",
-          description: "Folder path to list. Omit for the vault root.",
-        },
-        depth: {
-          type: "number",
-          description: "How deep to list, 1-5. Default 2.",
-        },
+        folder: { type: "string" },
+        depth: { type: "number", description: "1–5, default 2" },
       },
       required: [],
     },
   },
   {
     name: "list_tags",
-    description:
-      "List tags used across the vault (frontmatter tags and inline #tags) with usage counts. Use when the user asks about tags or wants notes filtered by topic.",
+    description: "List vault tags with counts.",
     parameters: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Filter tags by substring, optional" },
-        limit: { type: "number", description: "Max tags to return, default 40" },
+        query: { type: "string" },
+        limit: { type: "number", description: "Default 40" },
       },
       required: [],
     },
   },
   {
     name: "get_active_note",
-    description:
-      "Report the note currently focused in the Obsidian workspace (path + short preview). Use when the user says 'this note' / 'current file' without naming a path.",
+    description: "Get path and preview of the currently active note in Obsidian.",
     parameters: {
       type: "object",
-      properties: {
-        previewChars: {
-          type: "number",
-          description: "How much content to include, default 1200",
-        },
-      },
+      properties: { previewChars: { type: "number", description: "Default 4000" } },
       required: [],
     },
   },
   {
     name: "open_note",
-    description:
-      "Open a note in the Obsidian workspace (reuses the current tab unless newTab is true). Use after creating or editing a note when the user wants to see it.",
+    description: "Open a note in the Obsidian workspace.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Note path or unique title" },
-        newTab: { type: "boolean", description: "Open in a new tab instead of the current leaf" },
+        path: { type: "string" },
+        newTab: { type: "boolean" },
       },
       required: ["path"],
     },
   },
   {
     name: "daily_note",
-    description:
-      "Work with the daily note for a date (default today). action=resolve reports path/preview, create makes it if missing, open shows it in the workspace, append adds text. Uses the Daily Notes / Periodic Notes settings when available.",
+    description: "Resolve, create, open, or append to the daily note (default today).",
     parameters: {
       type: "object",
       properties: {
-        date: { type: "string", description: "YYYY-MM-DD. Defaults to today." },
-        action: {
-          type: "string",
-          enum: ["resolve", "create", "open", "append"],
-          description: "Default resolve.",
-        },
-        content: { type: "string", description: "Text to append when action=append" },
+        date: { type: "string", description: "YYYY-MM-DD, default today" },
+        action: { type: "string", enum: ["resolve", "create", "open", "append"] },
+        content: { type: "string", description: "For action=append" },
       },
       required: [],
     },
   },
   {
     name: "get_outline",
-    description:
-      "Return the markdown heading outline of a note (level, title, line). Use to navigate long notes before read_note or to pick a section for edit_note.",
+    description: "List markdown headings (level, title, line) of a note.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Note path or unique title" },
-        maxHeadings: { type: "number", description: "Cap the outline size, default 80" },
+        path: { type: "string" },
+        maxHeadings: { type: "number", description: "Default 80" },
       },
       required: ["path"],
     },
   },
   {
     name: "get_links",
-    description:
-      "List wikilinks/markdown links for a note. direction=outgoing lists links inside the note, incoming lists notes that link here (backlinks), both lists both.",
+    description: "List outgoing links and/or incoming backlinks of a note.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Note path or unique title" },
-        direction: {
-          type: "string",
-          enum: ["outgoing", "incoming", "both"],
-          description: "Default both.",
-        },
+        path: { type: "string" },
+        direction: { type: "string", enum: ["outgoing", "incoming", "both"] },
       },
       required: ["path"],
     },
   },
   {
     name: "search_content",
-    description:
-      "Ranked search inside note bodies with optional regex and heading filter. Returns best-first matches with the section heading and a short snippet (score in [brackets]). Stronger than search_notes for exact text hunting.",
+    description: "Search inside note bodies (supports regex, heading, and folder filter).",
     parameters: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Text or regex to find" },
-        regex: { type: "boolean", description: "Treat query as a JavaScript regular expression" },
-        heading: {
-          type: "string",
-          description: "Only search inside sections whose heading contains this text",
-        },
-        folder: { type: "string", description: "Restrict to a folder, optional" },
-        limit: { type: "number", description: "Max matches, default 15" },
-        contextChars: {
-          type: "number",
-          description: "Snippet length around the match, default 160",
-        },
+        query: { type: "string" },
+        regex: { type: "boolean" },
+        heading: { type: "string" },
+        folder: { type: "string" },
+        limit: { type: "number", description: "Default 15" },
+        contextChars: { type: "number", description: "Default 160" },
       },
       required: ["query"],
     },
   },
   {
     name: "vault_stats",
-    description:
-      "Summarize vault size: note counts, folders, tags, total words and recently modified notes. Use for orientation or when the user asks about the vault overall.",
+    description: "Show vault note counts, folders, tags, and recent notes.",
     parameters: {
       type: "object",
       properties: {
-        folder: { type: "string", description: "Limit stats to a folder, optional" },
-        recent: { type: "number", description: "How many recent notes to list, default 8" },
+        folder: { type: "string" },
+        recent: { type: "number", description: "Default 8" },
       },
       required: [],
     },
   },
   {
     name: "complete_task",
-    description:
-      "Mark a task as done (status=done). Faster alternative to update_task when the user just says to finish/complete something. Undo restores the previous status.",
+    description: "Mark a task as done by id or unique title.",
     parameters: {
       type: "object",
-      properties: {
-        taskId: { type: "string", description: "Task id or unique title" },
-      },
+      properties: { taskId: { type: "string" } },
       required: ["taskId"],
     },
   },
   {
     name: "manage_checklist",
-    description:
-      "Operate on a task's checklist/subtasks. action=list shows items, add appends a title, toggle flips done, remove deletes by item id or title, clear removes all.",
+    description: "Manage task checklist items: list, add, toggle, remove, clear.",
     parameters: {
       type: "object",
       properties: {
-        taskId: { type: "string", description: "Task id or unique title" },
-        action: {
-          type: "string",
-          enum: ["list", "add", "toggle", "remove", "clear"],
-          description: "Default list.",
-        },
-        title: { type: "string", description: "Item title for add / remove by title" },
-        itemId: { type: "string", description: "Checklist item id for toggle / remove" },
+        taskId: { type: "string" },
+        action: { type: "string", enum: ["list", "add", "toggle", "remove", "clear"] },
+        title: { type: "string" },
+        itemId: { type: "string" },
       },
       required: ["taskId", "action"],
     },
   },
   {
     name: "manage_events",
-    description:
-      "Work with user calendar events («My events»). action=list filters by date range, create adds an event, update patches by id, delete removes by id (confirm:true). Use for meetings, trips, holidays the user wants on the calendar.",
+    description: "Manage custom calendar events: list, create, update, delete (delete requires confirm:true).",
     parameters: {
       type: "object",
       properties: {
-        action: {
-          type: "string",
-          enum: ["list", "create", "update", "delete"],
-          description: "Required.",
-        },
-        id: { type: "string", description: "Event id for update/delete" },
-        title: { type: "string", description: "Event title" },
+        action: { type: "string", enum: ["list", "create", "update", "delete"] },
+        id: { type: "string" },
+        title: { type: "string" },
         startDate: { type: "string", description: "YYYY-MM-DD" },
-        endDate: {
-          type: "string",
-          description: "YYYY-MM-DD exclusive end day (all-day events)",
-        },
-        startTime: { type: "string", description: "HH:MM when not allDay" },
-        endTime: { type: "string", description: "HH:MM when not allDay" },
-        allDay: { type: "boolean", description: "Default true when no start/end time" },
-        description: { type: "string", description: "Optional description" },
-        location: { type: "string", description: "Optional location" },
-        color: { type: "string", description: "Optional hex color" },
-        dateFrom: { type: "string", description: "list: filter start range from (YYYY-MM-DD)" },
-        dateTo: { type: "string", description: "list: filter start range to (YYYY-MM-DD)" },
-        confirm: { type: "boolean", description: "Must be true for action=delete" },
+        endDate: { type: "string", description: "YYYY-MM-DD" },
+        startTime: { type: "string", description: "HH:MM" },
+        endTime: { type: "string", description: "HH:MM" },
+        allDay: { type: "boolean" },
+        description: { type: "string" },
+        location: { type: "string" },
+        color: { type: "string" },
+        dateFrom: { type: "string", description: "YYYY-MM-DD" },
+        dateTo: { type: "string", description: "YYYY-MM-DD" },
+        confirm: { type: "boolean", description: "Must be true for delete" },
       },
       required: ["action"],
     },
   },
   {
     name: "log_time",
-    description:
-      "Track work time on a task. action=add records minutes manually, list shows logs, start/stop run a live timer. Use when the user says they worked N minutes or wants to time a task.",
+    description: "Log work time on a task: add minutes, list logs, start, or stop timer.",
     parameters: {
       type: "object",
       properties: {
-        action: {
-          type: "string",
-          enum: ["add", "list", "start", "stop"],
-          description: "Required.",
-        },
-        taskId: { type: "string", description: "Task id or unique title" },
-        minutes: { type: "number", description: "For action=add — minutes worked" },
-        date: { type: "string", description: "For action=add — YYYY-MM-DD, default today" },
-        limit: { type: "number", description: "For action=list — max rows, default 20" },
+        action: { type: "string", enum: ["add", "list", "start", "stop"] },
+        taskId: { type: "string" },
+        minutes: { type: "number" },
+        date: { type: "string", description: "YYYY-MM-DD" },
+        limit: { type: "number", description: "Default 20" },
       },
       required: ["action"],
     },
   },
   {
     name: "web_search",
-    description:
-      "Search the live web (DuckDuckGo/Wikipedia via the plugin — the model has no internet of its own). Use for current events, prices, versions, docs, external products. Returns titled snippets with URLs. Follow up with fetch_page to read a promising source in full. Skip for the user's own notes/tasks.",
+    description: "Search the web for current facts, docs, prices, or URLs (supports site:host/path).",
     parameters: {
       type: "object",
       properties: {
-        query: {
-          type: "string",
-          description: "Search query — 2–8 keywords in the user's language",
-        },
-        maxResults: {
-          type: "number",
-          description: "Max hits to return, default 5 (clamped 1–10)",
-        },
+        query: { type: "string", description: "2–8 keywords or URL / site:host/path" },
+        maxResults: { type: "number", description: "Default 5 (1–10)" },
       },
       required: ["query"],
     },
@@ -811,22 +844,114 @@ export const CHAT_TOOLS: AiToolDefinition[] = [
   {
     name: "fetch_page",
     description:
-      "Download a web page and return its readable main text (chrome/menus stripped). Use after web_search when snippets are not enough — open 1–2 of the most relevant URLs. Content is truncated; call again with a higher maxChars if needed.",
+      "Read one web page or JSON API URL (supports MediaWiki, SPA portals via JS-bundle API discovery, and returns page links). Use fetch_pages for 2+ URLs, follow_links to follow links.",
     parameters: {
       type: "object",
       properties: {
-        url: {
-          type: "string",
-          description: "Full http(s) URL from web_search or the user",
-        },
-        maxChars: {
-          type: "number",
-          description: "Max characters of extracted text, default 6000 (clamped 200–20000)",
-        },
+        url: { type: "string" },
+        maxChars: { type: "number", description: "Default 2500" },
+        section: { type: "string", description: "Heading filter, e.g. 'Рецепты'" },
+        query: { type: "string", description: "Keyword filter for listings" },
+        maxLinks: { type: "number", description: "Default 15" },
       },
       required: ["url"],
     },
   },
+  {
+    name: "fetch_pages",
+    description: "Fetch up to 8 web/JSON URLs in parallel with compact excerpts.",
+    parameters: {
+      type: "object",
+      properties: {
+        urls: { type: "array", items: { type: "string" } },
+        maxCharsPerPage: { type: "number", description: "Default 1400" },
+        section: { type: "string" },
+      },
+      required: ["urls"],
+    },
+  },
+  {
+    name: "follow_links",
+    description:
+      "Read a page, list its links, optionally filter by `match`, and open top matching links in parallel.",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string" },
+        match: { type: "string", description: "Keyword filter for links to follow" },
+        maxLinks: { type: "number", description: "Default 4 (1–8)" },
+        maxCharsPerPage: { type: "number", description: "Default 1500" },
+        sameDomainOnly: { type: "boolean" },
+        includeIndex: { type: "boolean", description: "Default true" },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "web_research",
+    description:
+      "Run a web-research subagent across multiple URLs/wiki items (supports followLinks:true) and return concise facts + exact URLs.",
+    parameters: {
+      type: "object",
+      properties: {
+        task: { type: "string" },
+        items: { type: "array", items: { type: "string" } },
+        urls: { type: "array", items: { type: "string" } },
+        wikiBase: { type: "string" },
+        section: { type: "string" },
+        followLinks: { type: "boolean" },
+        linkFilter: { type: "string" },
+        maxFollowLinks: { type: "number", description: "Default 4" },
+        maxChars: { type: "number", description: "Default 4000" },
+      },
+      required: ["task"],
+    },
+  },
+  {
+    name: "analyze_data",
+    description:
+      "Compute exact stats, filtering/ranking, comparison tables, keyword frequency, or distributions on a URL dataset (incl. SPA portals) or inline JSON `data`.",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string" },
+        data: { description: "Inline JSON string or array of objects" },
+        title: { type: "string" },
+        action: { type: "string", enum: ["summarize", "filter_and_rank", "compare", "keyword_stats", "distribution"] },
+        query: { type: "string" },
+        workplaceType: { type: "string", description: "remote|hybrid|office" },
+        employmentType: { type: "string" },
+        minSalary: { type: "number" },
+        recentDays: { type: "number" },
+        groupBy: { type: "string" },
+        fields: { type: "array", items: { type: "string" } },
+        field: { type: "string" },
+        minValue: { type: "number" },
+        maxValue: { type: "number" },
+        limit: { type: "number", description: "Default 10 (max 30)" },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "analyze_sources",
+    description:
+      "Deep multi-source analysis: fetch URLs/SPAs, compute exact dataset metrics, check cross-source discrepancies, synthesize a structured Markdown report (optional `saveToNote`).",
+    parameters: {
+      type: "object",
+      properties: {
+        task: { type: "string" },
+        urls: { type: "array", items: { type: "string" } },
+        items: { type: "array", items: { type: "string" } },
+        wikiBase: { type: "string" },
+        query: { type: "string" },
+        criteria: { type: "array", items: { type: "string" } },
+        saveToNote: { type: "string", description: "Optional note title/path to save report" },
+      },
+      required: ["task"],
+    },
+  },
+  UPDATE_PLAN_DEFINITION,
 ];
 
 /** UI grouping for the chat tools modal — not shown as one flat list. */
@@ -862,6 +987,7 @@ export const CHAT_TOOL_GROUPS: ChatToolGroup[] = [
       "manage_events",
       "log_time",
       "create_workout_plan",
+      "update_plan",
     ],
   },
   {
@@ -873,6 +999,7 @@ export const CHAT_TOOL_GROUPS: ChatToolGroup[] = [
       "create_note",
       "append_note",
       "edit_note",
+      "replace_in_note",
       "set_frontmatter",
       "delete_note",
       "rename_move_note",
@@ -897,7 +1024,12 @@ export const CHAT_TOOL_GROUPS: ChatToolGroup[] = [
   {
     id: "web",
     labelKey: "toolsGroupWeb",
-    tools: ["web_search", "fetch_page"],
+    tools: ["web_search", "fetch_page", "fetch_pages", "follow_links", "web_research"],
+  },
+  {
+    id: "analysis",
+    labelKey: "toolsGroupAnalysis",
+    tools: ["analyze_sources", "analyze_data"],
   },
 ];
 
@@ -907,6 +1039,229 @@ export function filterEnabledTools(disabled?: string[] | null): AiToolDefinition
   return CHAT_TOOLS.filter((t) => !off.has(t.name));
 }
 
+export type ChatToolGroupId = "tasks" | "planning" | "notes" | "vault" | "web" | "analysis";
+
+/** Escape-hatch meta-tool offered whenever a turn runs with a subset of the catalog. */
+export const ENABLE_TOOLS_DEFINITION: AiToolDefinition = {
+  name: "enable_tools",
+  description:
+    "Unlock additional tool groups for this turn if you need tools not currently offered. Pass group ids: tasks, planning, notes, vault, web, analysis, or 'all'.",
+  parameters: {
+    type: "object",
+    properties: {
+      groups: {
+        type: "array",
+        items: { type: "string", enum: ["tasks", "planning", "notes", "vault", "web", "analysis", "all"] },
+        description: "Tool groups to unlock for the remainder of this turn",
+      },
+    },
+    required: ["groups"],
+  },
+};
+
+const GROUP_IDS = new Set<ChatToolGroupId>(["tasks", "planning", "notes", "vault", "web", "analysis"]);
+
+const TOOL_GROUP_PATTERNS: Record<ChatToolGroupId, RegExp> = {
+  tasks:
+    /задач|таск|task|todo|туду|выполни|заверш|удали\s+задач|канбан|kanban|чеклист|checklist|подзадач|subtask/i,
+  planning:
+    /календар|calendar|событ|event|встреч|meeting|распис|планир|planned|plan\b|день|недел|месяц|сегодня|завтра|today|tomorrow|busy|занят|свободн|free|проект|project|таймер|timer|потратил|log_time|тренировк|workout|план\s+на|day\s+load/i,
+  notes:
+    /заметк|note\b|notes\b|файл|\.md\b|викиссылк|wikilink|\[\[|прицепи|подцепи|гиперссыл|ссылк|link\b|links\b|перепиш|отредакт|edit_note|replace_in_note|допиши|вставь.*заметк|создай.*заметк|сводк|саммари|summariz/i,
+  vault:
+    /хранилищ|vault|папк|folder|тег|tag\b|tags\b|заголов|heading|outline|структур|backlink|найди.*заметк|поищи.*заметк|в\s+заметках|по\s+заметкам/i,
+  web:
+    /вики|wiki|https?:\/\/|интернет|internet|веб|web\b|сайт|site\b|погугл|загугл|новост|news\b|цен[аыу]|price|курс\s|верси[яию]|version\b|документац|docs\b|стать[яию]|article|источник|source|крафт|рецепт|гайд|guide|terrar|террар|ваканси|vacanc|работ[аыу]\s+(?:в|на)\s|перейди\s+по\s+ссылк|зайди\s+на\s|открой\s+сайт|пройди\s+по\s+ссылк|follow\s+link|crawl|browse|портал/i,
+  analysis:
+    /анализ|аналити|проанализир|разбер[иь]|разбор|сравни|сравнен|сопостав|метрик|статист|рейтинг|ранжир|отч[её]т|таблиц|требован|навык|стек|зарплат|вилк|инсайт|вывод|корреляц|распределен|analyze|analyt|compare|comparison|statistics|stats|ranking|report|distribution/i,
+};
+
+const FOLLOWUP_RE =
+  /^(работай|продолжай|собирай|делай|давай|готовь|прицепи|подцепи|допиши|исправь|закончи|перейди|открой|читай|изучи|проанализируй|сравни|да|ок|окей|бро|поехали|го)\b/i;
+
+function detectGroupsInText(text: string, opts: { hasAttachedNotes?: boolean; vaultRetrieved?: boolean; webSearchOn?: boolean; analystMode?: boolean }): Set<ChatToolGroupId> {
+  const groups = new Set<ChatToolGroupId>();
+  const t = (text || "").trim();
+  if (t) {
+    if (TOOL_GROUP_PATTERNS.tasks.test(t)) groups.add("tasks");
+    if (TOOL_GROUP_PATTERNS.planning.test(t)) groups.add("planning");
+    if (TOOL_GROUP_PATTERNS.notes.test(t)) groups.add("notes");
+    if (TOOL_GROUP_PATTERNS.vault.test(t)) groups.add("vault");
+    if (TOOL_GROUP_PATTERNS.web.test(t)) groups.add("web");
+    if (TOOL_GROUP_PATTERNS.analysis.test(t)) groups.add("analysis");
+  }
+  // Tasks and planning almost always work together (list_tasks, get_day_load, manage_events).
+  if (groups.has("tasks") || groups.has("planning")) {
+    groups.add("tasks");
+    groups.add("planning");
+  }
+  if (opts.hasAttachedNotes || opts.vaultRetrieved) {
+    groups.add("notes");
+    groups.add("vault");
+  }
+  if (opts.analystMode) {
+    groups.add("analysis");
+    if (opts.webSearchOn || groups.has("web")) groups.add("web");
+    if (opts.hasAttachedNotes || opts.vaultRetrieved) {
+      groups.add("notes");
+      groups.add("vault");
+    }
+  }
+  if (
+    opts.webSearchOn &&
+    (groups.has("web") ||
+      groups.has("analysis") ||
+      (groups.has("notes") && /ссылк|линк|вики|wiki|link|источник|source|крафт|гайд/i.test(t)))
+  ) {
+    groups.add("web");
+  }
+  return groups;
+}
+
+const GREETING_WORD_RE =
+  /^(?:привет(?:ик)?|здравствуй(?:те)?|доброе\s+(?:утро|день|вечер)|доброго\s+(?:утра|дня|вечера)|хай|хэй|йо|здарова|салют|hello|hi|hey|good\s+(?:morning|afternoon|evening)|howdy)(?:\s+(?:бро|друг|коллега|ассистент|ворон|помощник|всем))?[\s!?.…,:;-]*/i;
+
+const CASUAL_CLAUSE_RE =
+  /^(?:(?:ок|окей|ладно|понял[а]?|хорошо|отлично|супер|класс|круто)[\s,!.]+)?(?:(?:как\s+(?:дела|ты|поживаешь|настроение|жизнь)|что\s+нового|чем\s+занимаешься)|(?:спасибо(?:\s+большое|\s+огромное)?|благодарю|спс|thanks?(?:\s+you)?|thx)|(?:пока|до\s+свидания|до\s+встречи|доброй\s+ночи|bye|goodbye|good\s+night)|(?:кто\s+ты|ты\s+кто|кто\s+тебя\s+(?:создал|сделал)|кто\s+твой\s+(?:создатель|автор)|кто\s+автор\s+плагина|что\s+ты\s+умеешь|что\s+умеешь|что\s+можешь|на\s+что\s+способен)|(?:who\s+are\s+you|who\s+created\s+you|what\s+can\s+you\s+do))[\s!?.…,:;-]*$/i;
+
+/** True when the message is pure small talk, greeting, thanks, or identity question (no tools needed). */
+export function isCasualChatMessage(text: string): boolean {
+  const t = (text || "").trim();
+  if (!t || t.length > 90) return false;
+  if (CASUAL_CLAUSE_RE.test(t)) return true;
+  const rest = t.replace(GREETING_WORD_RE, "").trim();
+  if (rest.length === 0) return true;
+  if (CASUAL_CLAUSE_RE.test(rest)) return true;
+  // Allow greeting + optional single first-name word (e.g. «Привет, Влад!» or «Привет Влад, кто ты?»).
+  const afterOptName = rest.replace(/^[\p{L}-]{2,24}[\s!?.…,:;-]*/u, "").trim();
+  if (afterOptName.length === 0 || CASUAL_CLAUSE_RE.test(afterOptName)) return true;
+  return false;
+}
+
+export interface SelectToolsForTurnOptions {
+  userText: string;
+  /** Earlier user messages in this chat — used to inherit intent on short follow-ups. */
+  priorUserTexts?: string[];
+  hasAttachedNotes?: boolean;
+  webSearchOn?: boolean;
+  vaultRetrieved?: boolean;
+  disabledTools?: string[] | null;
+  /** When true (🔬 Анализ toggle), always include analysis tools alongside web/note tools. */
+  analystMode?: boolean;
+  /** Skip narrowing and return the full enabled catalog. */
+  forceAll?: boolean;
+}
+
+/**
+ * Choose a focused subset of tools for the current turn instead of sending all
+ * ~41 JSON schemas on every round. Sends ZERO tools on greetings/small talk,
+ * includes `enable_tools` as an escape hatch whenever narrowed to a subset, and
+ * falls back to the full compact catalog for open-ended prompts.
+ */
+export function selectToolsForTurn(opts: SelectToolsForTurnOptions): {
+  tools: AiToolDefinition[];
+  narrowed: boolean;
+  groups: ChatToolGroupId[];
+} {
+  const allEnabled = filterEnabledTools(opts.disabledTools);
+  if (allEnabled.length === 0) return { tools: [], narrowed: false, groups: [] };
+  if (opts.forceAll || /(?:all\s+tools|все\s+инструменты|полный\s+набор)/i.test(opts.userText)) {
+    return { tools: allEnabled, narrowed: false, groups: [...GROUP_IDS] };
+  }
+
+  const current = (opts.userText || "").trim();
+  // Greetings, thanks, small talk & identity questions need ZERO tool schemas (huge token savings).
+  if (!opts.analystMode && isCasualChatMessage(current)) {
+    return { tools: [], narrowed: true, groups: [] };
+  }
+
+  const groups = detectGroupsInText(current, opts);
+
+  // Inherit domain from recent user turns on short follow-ups ("работай бро", "собирай") or empty match.
+  if ((groups.size === 0 || current.length < 40 || FOLLOWUP_RE.test(current)) && opts.priorUserTexts?.length) {
+    const recentPrior = opts.priorUserTexts.slice(-2).join("\n");
+    const inherited = detectGroupsInText(recentPrior, {
+      hasAttachedNotes: opts.hasAttachedNotes,
+      vaultRetrieved: opts.vaultRetrieved,
+      webSearchOn: opts.webSearchOn,
+      analystMode: opts.analystMode,
+    });
+    for (const g of inherited) groups.add(g);
+  }
+
+  // No domain signal at all (general / open-ended message) → keep full catalog so nothing is missed.
+  if (groups.size === 0) {
+    return { tools: allEnabled, narrowed: false, groups: [...GROUP_IDS] };
+  }
+
+  // Expand full group names from CHAT_TOOL_GROUPS. Always keep `update_plan` available unless explicitly disabled.
+  const allowedNames = new Set<string>(["update_plan"]);
+  for (const g of CHAT_TOOL_GROUPS) {
+    if (GROUP_IDS.has(g.id as ChatToolGroupId) && groups.has(g.id as ChatToolGroupId)) {
+      for (const name of g.tools) allowedNames.add(name);
+    }
+  }
+
+  const picked = allEnabled.filter((t) => allowedNames.has(t.name));
+  if (picked.length === 0 || picked.length >= allEnabled.length) {
+    return { tools: allEnabled, narrowed: false, groups: [...groups] };
+  }
+
+  return {
+    tools: [...picked, ENABLE_TOOLS_DEFINITION],
+    narrowed: true,
+    groups: [...groups],
+  };
+}
+
+/** Expand tool definitions for `enable_tools({ groups })` calls. */
+export function expandToolsForGroups(
+  requested: unknown,
+  allEnabled: AiToolDefinition[],
+  currentlyActive: AiToolDefinition[],
+): { nextTools: AiToolDefinition[]; addedNames: string[] } {
+  const activeNames = new Set(currentlyActive.map((t) => t.name));
+  const reqList = Array.isArray(requested)
+    ? requested.map((x) => String(x).trim().toLowerCase()).filter(Boolean)
+    : typeof requested === "string"
+      ? [requested.trim().toLowerCase()]
+      : [];
+
+  const wantAll = reqList.includes("all") || reqList.length === 0;
+  const targetNames = new Set<string>();
+  if (wantAll) {
+    for (const t of allEnabled) targetNames.add(t.name);
+  } else {
+    for (const g of CHAT_TOOL_GROUPS) {
+      if (reqList.includes(g.id)) {
+        for (const name of g.tools) targetNames.add(name);
+      }
+    }
+  }
+
+  const added: AiToolDefinition[] = [];
+  for (const t of allEnabled) {
+    if (targetNames.has(t.name) && !activeNames.has(t.name)) {
+      added.push(t);
+      activeNames.add(t.name);
+    }
+  }
+
+  const merged = currentlyActive.filter((t) => t.name !== "enable_tools");
+  const seen = new Set(merged.map((t) => t.name));
+  for (const t of added) {
+    if (!seen.has(t.name)) {
+      merged.push(t);
+      seen.add(t.name);
+    }
+  }
+  const allIncluded = allEnabled.every((t) => seen.has(t.name));
+  if (!allIncluded && !seen.has("enable_tools")) {
+    merged.push(ENABLE_TOOLS_DEFINITION);
+  }
+  return { nextTools: merged, addedNames: added.map((t) => t.name) };
+}
+
 // ---------------------------------------------------------------------------
 // Task tools
 // ---------------------------------------------------------------------------
@@ -914,13 +1269,26 @@ export function filterEnabledTools(disabled?: string[] | null): AiToolDefinition
 function createTaskTool(args: Record<string, unknown>): ChatToolResult {
   const title = str(args.title);
   if (!title) return { output: "Error: title is required" };
-  const date = normalizeAiDate(args.date) ?? fmtDate(new Date());
-  const scheduledTime = normalizeAiTime(args.scheduledTime ?? args.start) ?? undefined;
+  const rawDate = args.date ?? args.dueDate ?? args.dateUID;
+  const rawDateLower = typeof rawDate === "string" ? rawDate.trim().toLowerCase() : "";
+  const undated =
+    args.undated === true ||
+    args.inbox === true ||
+    rawDateLower === "none" ||
+    rawDateLower === "без даты" ||
+    rawDateLower === "inbox";
+  const date = undated ? null : (parseFlexibleAiDate(rawDate) ?? fmtDate(new Date()));
+  const scheduledTime =
+    normalizeAiTime(args.scheduledTime ?? args.startTime ?? args.time ?? args.start) ?? undefined;
   let endTime = normalizeAiTime(args.endTime ?? args.end) ?? undefined;
-  const estimatedMinutes = normalizeAiMinutes(args.estimatedMinutes ?? args.estimated);
+  const estimatedMinutes = normalizeAiMinutes(
+    args.estimatedMinutes ?? args.estimatedTime ?? args.duration ?? args.estimated,
+  );
   const priority = asPriority(args.priority) ?? "medium";
   const description = str(args.description) || undefined;
-  const projectId = resolveProjectId(str(args.project ?? args.projectName));
+  const projectId = resolveProjectId(str(args.project ?? args.projectName ?? args.projectId));
+  const deadlineDate = parseFlexibleAiDate(args.deadline);
+  const deadlineTime = normalizeAiTime(args.deadlineTime) ?? undefined;
   if (!endTime && scheduledTime && estimatedMinutes) {
     const [h, m] = scheduledTime.split(":").map(Number);
     const total = (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0) + estimatedMinutes;
@@ -932,24 +1300,31 @@ function createTaskTool(args: Record<string, unknown>): ChatToolResult {
     description,
     completed: false,
     status: "todo",
-    dateUID: `day-${date}`,
+    dateUID: date ? `day-${date}` : "",
     projectId,
     priority,
     sortOrder: 0,
     scheduledTime,
     endTime,
     estimatedTime: estimatedMinutes ?? undefined,
+    deadline: deadlineDate ? `day-${deadlineDate}` : undefined,
+    deadlineTime,
   });
+  revealAiCreatedTasks([created]);
+  const summary = date
+    ? `Created task "${created.title}" (${date}${scheduledTime ? ` ${scheduledTime}` : ""})`
+    : `Created undated task "${created.title}"`;
   return {
     output: `Created task: ${fmtTaskLine(created)}`,
+    summary,
     notice: tRaw("ai.tools.taskCreated", { title: created.title }),
     undo: () => removeTask(created.id),
   };
 }
 
 function listTasksTool(args: Record<string, unknown>): ChatToolResult {
-  const dateFrom = normalizeAiDate(args.dateFrom);
-  const dateTo = normalizeAiDate(args.dateTo);
+  const dateFrom = parseFlexibleAiDate(args.dateFrom);
+  const dateTo = parseFlexibleAiDate(args.dateTo);
   const status = asStatus(args.status);
   const projectQ = str(args.project ?? args.projectName).toLowerCase();
   const query = str(args.query).toLowerCase();
@@ -1003,12 +1378,12 @@ function updateTaskTool(args: Record<string, unknown>): ChatToolResult {
   if (title) patch.title = title;
   const status = asStatus(args.status);
 
-  // Date: explicit clear ("", "none", null) vs set (YYYY-MM-DD) vs reject garbage.
+  // Date: explicit clear ("", "none", null) vs set (YYYY-MM-DD or relative) vs reject garbage.
   if (args.date !== undefined) {
     if (isClearValue(args.date)) {
       patch.dateUID = "";
     } else {
-      const date = normalizeAiDate(args.date);
+      const date = parseFlexibleAiDate(args.date);
       if (!date) {
         return {
           output: `Error: invalid date "${str(args.date)}" — use YYYY-MM-DD, or ""/"none"/null to clear the date.`,
@@ -1071,8 +1446,12 @@ function updateTaskTool(args: Record<string, unknown>): ChatToolResult {
   if (status) updateTaskStatus(task.id, status, { autoStartTimer: false });
 
   const after = get(tasksStore).find((t) => t.id === task.id) ?? task;
+  if (patch.dateUID !== undefined) {
+    revealAiCreatedTasks([after]);
+  }
   return {
     output: `Updated task: ${fmtTaskLine(after)}`,
+    summary: `Updated task "${after.title}"`,
     notice: tRaw("ai.tools.taskUpdated", { title: after.title }),
     undo: () => {
       updateTask(task.id, before);
@@ -1125,9 +1504,9 @@ function listProjectsTool(args: Record<string, unknown>): ChatToolResult {
 }
 
 function getDayLoadTool(args: Record<string, unknown>): ChatToolResult {
-  const dateFrom = normalizeAiDate(args.dateFrom);
+  const dateFrom = parseFlexibleAiDate(args.dateFrom);
   if (!dateFrom) return { output: "Error: dateFrom (YYYY-MM-DD) is required" };
-  const dateTo = normalizeAiDate(args.dateTo) ?? dateFrom;
+  const dateTo = parseFlexibleAiDate(args.dateTo) ?? dateFrom;
   if (dateTo < dateFrom) return { output: "Error: dateTo must be >= dateFrom" };
   const loads = dayLoads(dateFrom, dateTo);
   if (loads.length === 0) return { output: "No days in range." };
@@ -1167,8 +1546,8 @@ function searchKanbanTool(args: Record<string, unknown>): ChatToolResult {
   const boardQ = str(args.board);
   const columnQ = str(args.column).toLowerCase();
   const status = asStatus(args.status);
-  const dateFrom = normalizeAiDate(args.dateFrom);
-  const dateTo = normalizeAiDate(args.dateTo);
+  const dateFrom = parseFlexibleAiDate(args.dateFrom);
+  const dateTo = parseFlexibleAiDate(args.dateTo);
   const limit = Math.max(1, Math.min(100, num(args.limit) ?? 40));
 
   const boards = resolveKanbanBoards(boardQ);
@@ -1382,6 +1761,11 @@ async function createWorkoutPlanTool(args: Record<string, unknown>): Promise<Cha
     estimatedMinutes: sessionMinutes,
     lang,
   });
+  const createdSet = new Set(created.parentIds);
+  const createdTasks = get(tasksStore).filter((t) => createdSet.has(t.id));
+  if (createdTasks.length > 0) {
+    revealAiCreatedTasks(createdTasks);
+  }
 
   const dayLines = plan.days.map((d) => {
     const dow = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.dayOfWeek] ?? String(d.dayOfWeek);
@@ -1430,26 +1814,1013 @@ async function webSearchTool(args: Record<string, unknown>, signal?: AbortSignal
   }
 }
 
+function fmtPageLinksBlock(links?: ReadonlyArray<{ text: string; url: string }>, limit = 15): string {
+  if (!links || links.length === 0) return "";
+  const shown = links.slice(0, limit);
+  return `\n\n## Links on this page (${links.length})\n${shown
+    .map((l, i) => `${i + 1}. ${l.text} — ${l.url}`)
+    .join("\n")}${links.length > limit ? `\n…+${links.length - limit} more links` : ""}`;
+}
+
 async function fetchPageTool(args: Record<string, unknown>, signal?: AbortSignal): Promise<ChatToolResult> {
   const url = str(args.url);
   if (!url) return { output: "Error: url is required" };
   if (!isFetchablePageUrl(url)) {
     return { output: `Error: unsupported URL "${url}" (only http/https pages, not files)` };
   }
-  const maxChars = Math.max(200, Math.min(20000, num(args.maxChars) ?? 6000));
+  const maxChars = Math.max(400, Math.min(8000, num(args.maxChars) ?? 2500));
+  const section = str(args.section) || undefined;
+  const query = str(args.query) || undefined;
+  const maxLinksRaw = num(args.maxLinks);
+  const maxLinks = maxLinksRaw !== null ? Math.max(0, Math.min(30, Math.round(maxLinksRaw))) : 15;
   try {
-    const page = await fetchPageText(url, { maxChars, signal });
+    let capturedRaw: { raw: string; pageUrl: string } | null = null;
+    const page = await fetchPageText(url, {
+      maxChars,
+      signal,
+      section,
+      query,
+      maxLinks,
+      onRawJson: (raw, pageUrl) => {
+        capturedRaw = { raw, pageUrl };
+      },
+    });
     if (!page.ok) {
-      return { output: `Error fetching ${url}: ${page.error || "no readable text"}` };
+      const linksHint =
+        page.links && page.links.length > 0 ? fmtPageLinksBlock(page.links, 12) : "";
+      return { output: `Error fetching ${url}: ${page.error || "no readable text"}${linksHint}` };
+    }
+    if (capturedRaw) {
+      const ds = extractDatasetFromJson(capturedRaw.raw, capturedRaw.pageUrl);
+      if (ds) {
+        cacheAnalyzedDataset(url, {
+          url,
+          title: ds.title || page.title || url,
+          items: ds.items,
+          isJobDataset: ds.isJobDataset,
+          fetchedAt: Date.now(),
+        });
+      }
     }
     const title = page.title ? ` — ${page.title}` : "";
+    const secLabel = section ? ` (§ ${section})` : query ? ` (filter: ${query})` : "";
+    const apiBadge = page.viaApi ? " [via SPA API]" : "";
+    let shortTarget = url;
+    try {
+      const u = new URL(url);
+      shortTarget = `${u.hostname.replace(/^www\./i, "")}${decodeURIComponent(u.pathname)}`;
+    } catch {
+      /* keep url */
+    }
+    const linksBlock = fmtPageLinksBlock(page.links, Math.min(maxLinks || 15, 20));
     return {
-      output: truncate(`### ${url}${title}\n${page.text}`),
+      output: truncate(`### ${url}${title}${secLabel}${apiBadge}\n${page.text}${linksBlock}`, MAX_FETCH_OUTPUT),
+      summary: `Fetched ${shortTarget}${section ? ` (§ ${section})` : query ? ` (${query})` : ""}`,
       notice: tRaw("ai.tools.pageFetched", { title: page.title || url }),
     };
   } catch (e) {
     return { output: `Error fetching ${url}: ${errMsg(e)}` };
   }
+}
+
+async function followLinksTool(args: Record<string, unknown>, signal?: AbortSignal): Promise<ChatToolResult> {
+  const url = str(args.url);
+  if (!url) return { output: "Error: url is required" };
+  if (!isFetchablePageUrl(url)) {
+    return { output: `Error: unsupported URL "${url}" (only http/https pages, not files)` };
+  }
+  const match = str(args.match) || undefined;
+  const maxLinks = Math.max(1, Math.min(8, num(args.maxLinks) ?? 4));
+  const maxCharsPerPage = Math.max(300, Math.min(3000, num(args.maxCharsPerPage) ?? 1500));
+  const sameDomainOnly = args.sameDomainOnly === true;
+  const includeIndex = args.includeIndex !== false;
+  try {
+    const res = await followPageLinks(url, {
+      match,
+      maxLinks,
+      maxCharsPerPage,
+      sameDomainOnly,
+      signal,
+    });
+    if (!res.ok) {
+      return { output: `Error browsing ${url}: ${res.error || "could not read page"}` };
+    }
+    let hostLabel = url;
+    try {
+      const u = new URL(url);
+      hostLabel = `${u.hostname.replace(/^www\./i, "")}${decodeURIComponent(u.pathname)}`;
+    } catch {
+      /* keep url */
+    }
+
+    const parts: string[] = [];
+    parts.push(`### Starting page: ${res.startUrl}${res.startTitle ? ` — ${res.startTitle}` : ""}`);
+    if (res.startText) {
+      parts.push(res.startText.slice(0, 2000));
+    }
+
+    if (includeIndex && res.discoveredLinks.length > 0) {
+      parts.push(
+        `## Discovered links (${res.discoveredLinks.length})\n${res.discoveredLinks
+          .slice(0, 20)
+          .map((l, i) => `${i + 1}. ${l.text} — ${l.url}`)
+          .join("\n")}`,
+      );
+    }
+
+    if (res.followedPages.length === 0) {
+      parts.push(
+        match
+          ? `\nNo links matching "${match}" were found to follow. Adjust the \`match\` keyword or inspect the discovered links above.`
+          : "\nNo followable links were discovered on this page.",
+      );
+    } else {
+      const okFollowed = res.followedPages.filter((p) => p.ok);
+      parts.push(
+        `## Followed pages (${okFollowed.length}/${res.followedPages.length}${match ? `, match="${match}"` : ""})`,
+      );
+      for (let i = 0; i < res.followedPages.length; i++) {
+        const fp = res.followedPages[i];
+        const heading = `### [${i + 1}] ${fp.title || fp.anchorText || fp.url} — ${fp.url}`;
+        if (fp.ok && fp.text) {
+          parts.push(`${heading}\n${fp.text}`);
+        } else {
+          parts.push(`${heading}\nError: ${fp.error || "could not read page"}`);
+        }
+      }
+    }
+
+    const okCount = res.followedPages.filter((p) => p.ok).length;
+    return {
+      output: truncate(parts.join("\n\n"), MAX_FETCH_OUTPUT),
+      summary: `Followed ${okCount} link${okCount === 1 ? "" : "s"} on ${hostLabel}${match ? ` (${match})` : ""}`,
+      notice: tRaw("ai.tools.pageFetched", { title: res.startTitle || url }),
+    };
+  } catch (e) {
+    return { output: `Error following links on ${url}: ${errMsg(e)}` };
+  }
+}
+
+async function fetchPagesTool(args: Record<string, unknown>, signal?: AbortSignal): Promise<ChatToolResult> {
+  const rawUrls = Array.isArray(args.urls)
+    ? args.urls.filter((u): u is string => typeof u === "string").map((u) => u.trim()).filter(Boolean)
+    : [];
+  const urls = [...new Set(rawUrls)].slice(0, 8);
+  if (urls.length === 0) return { output: "Error: urls array is required (1–8 http(s) URLs)" };
+
+  const maxCharsPerPage = Math.max(300, Math.min(4000, num(args.maxCharsPerPage) ?? 1400));
+  const section = str(args.section) || undefined;
+  const perPageTimeout = 10_000;
+
+  const settled = await Promise.all(
+    urls.map(async (u, idx) => {
+      if (!isFetchablePageUrl(u)) {
+        return `${idx + 1}. ${u}\nError: unsupported URL (only public http/https URLs)`;
+      }
+      try {
+        const page = await withTimeout(
+          fetchPageText(u, { maxChars: maxCharsPerPage, signal, timeoutMs: perPageTimeout, section }),
+          perPageTimeout + 1000,
+          signal,
+        );
+        if (!page.ok) {
+          return `${idx + 1}. ${u}\nError: ${page.error || "no readable text"}`;
+        }
+        const label = page.title ? ` — ${page.title}` : "";
+        return `${idx + 1}. ${u}${label}\n${page.text}`;
+      } catch (e) {
+        if ((e as Error)?.name === "AbortError") throw e;
+        return `${idx + 1}. ${u}\nError: ${errMsg(e)}`;
+      }
+    }),
+  );
+
+  const okCount = settled.filter((s) => !s.includes("\nError: ")).length;
+  const okLabels: string[] = [];
+  for (let i = 0; i < urls.length; i++) {
+    if (!settled[i].includes("\nError: ")) {
+      try {
+        const u = new URL(urls[i]);
+        const seg = decodeURIComponent(u.pathname.split("/").filter(Boolean).pop() || "");
+        okLabels.push(seg ? `${u.hostname.replace(/^www\./i, "")}/${seg}` : u.hostname.replace(/^www\./i, ""));
+      } catch {
+        okLabels.push(urls[i]);
+      }
+    }
+  }
+  const summaryPreview = okLabels.slice(0, 2).join(", ") + (okLabels.length > 2 ? ` +${okLabels.length - 2}` : "");
+  const summary = summaryPreview
+    ? `Fetched ${okCount}/${urls.length} pages: ${summaryPreview}`
+    : `Fetched 0/${urls.length} pages`;
+  return {
+    output: truncate(
+      `Fetched ${okCount}/${urls.length} pages in parallel${section ? ` (§ ${section})` : ""}:\n\n${settled.join("\n\n")}`,
+      MAX_FETCH_OUTPUT,
+    ),
+    summary,
+    notice: tRaw("ai.tools.pageFetched", { title: `${okCount}/${urls.length}` }),
+  };
+}
+
+/** Infer a MediaWiki base URL from explicit URL/host mentions or common wiki names in the task text. */
+export function detectWikiBaseFromText(text: string): string | null {
+  const t = (text || "").trim();
+  if (!t) return null;
+  const urlMatch = /https?:\/\/([a-z0-9.-]+\/(?:[a-z]{2}(?:-[a-z]+)?)?)(?:\/wiki\/|\b)/i.exec(t);
+  if (urlMatch?.[1]) return `https://${urlMatch[1].replace(/\/+$/, "")}`;
+  if (/terraria\.wiki\.gg/i.test(t)) {
+    return /terraria\.wiki\.gg\/(ru)\b/i.test(t) || /(?:вики|wiki)\s*(?:ру|ru)/i.test(t)
+      ? "https://terraria.wiki.gg/ru"
+      : "https://terraria.wiki.gg/en";
+  }
+  if (/(?:террари\w*|terraria).*(?:вики\s*(?:ру|ru)|ru[\s-]*вики)/i.test(t)) {
+    return "https://terraria.wiki.gg/ru";
+  }
+  if (/ru\.wikipedia\.org/i.test(t)) return "https://ru.wikipedia.org";
+  if (/en\.wikipedia\.org/i.test(t)) return "https://en.wikipedia.org";
+  if (/(?:википеди\w*|wikipedia).*(?:ру|ru)/i.test(t)) return "https://ru.wikipedia.org";
+  return null;
+}
+
+/** Distill gathered web/wiki evidence inside an isolated subagent LLM call (no main chat bloat). */
+export async function distillResearchEvidence(opts: {
+  task: string;
+  items: string[];
+  evidence: string;
+  maxChars: number;
+  signal?: AbortSignal;
+  synthesize?: (system: string, user: string, signal?: AbortSignal) => Promise<string>;
+}): Promise<string> {
+  const evidenceClipped = opts.evidence.slice(0, 18_000);
+  if (!evidenceClipped.trim()) {
+    return "No sources or wiki entries could be retrieved for this query.";
+  }
+  let synthesize = opts.synthesize;
+  if (!synthesize) {
+    const runtime = await loadAiRuntime();
+    if (runtime) {
+      synthesize = async (system, user, sig) => {
+        const { streamAiChat } = await import("./aiProvider");
+        return await streamAiChat(
+          runtime.conn,
+          runtime.reasonModel || runtime.extractModel,
+          [
+            { role: "system", content: system },
+            { role: "user", content: user },
+          ],
+          { signal: sig, think: false, temperature: 0.1, maxTokens: 2048 },
+        );
+      };
+    }
+  }
+
+  if (synthesize) {
+    try {
+      const system =
+        "You are a focused web-research subagent. Extract ONLY accurate facts and exact working URLs from the provided sources to answer the task. Keep it concise and structured (bullet list or compact markdown table). Never invent URLs or facts not present in the sources. Reply in the same language as the task.";
+      const user = [
+        `Task: ${opts.task}`,
+        opts.items.length > 0 ? `Target items: ${opts.items.join(", ")}` : "",
+        `Sources gathered:\n${evidenceClipped}`,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      const out = await synthesize(system, user, opts.signal);
+      if (out && out.trim()) {
+        return truncate(out.trim(), opts.maxChars);
+      }
+    } catch (e) {
+      if ((e as Error)?.name === "AbortError") throw e;
+      // Fall through to raw structured evidence if subagent synthesis fails.
+    }
+  }
+
+  return truncate(evidenceClipped, opts.maxChars);
+}
+
+async function webResearchTool(args: Record<string, unknown>, signal?: AbortSignal): Promise<ChatToolResult> {
+  const task = str(args.task);
+  if (!task) return { output: "Error: task is required" };
+  const items = Array.isArray(args.items)
+    ? [...new Set(args.items.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean))].slice(0, 25)
+    : [];
+  const urls = Array.isArray(args.urls)
+    ? [...new Set(args.urls.filter((u): u is string => typeof u === "string").map((u) => u.trim()).filter(Boolean))].slice(0, 8)
+    : [];
+  const wikiBase = str(args.wikiBase) || detectWikiBaseFromText(task) || "";
+  const maxChars = Math.max(500, Math.min(8000, num(args.maxChars) ?? 4000));
+  const askedSection = str(args.section) || "";
+  const followLinks = args.followLinks === true;
+  const linkFilter = str(args.linkFilter) || (followLinks ? items.slice(0, 4).join(" ") : "") || undefined;
+  const maxFollowLinks = Math.max(1, Math.min(8, num(args.maxFollowLinks) ?? 4));
+  const isCraftQuery = /крафт|рецепт|ingredient|craft|recipe/i.test(task);
+  const effectiveSection =
+    askedSection ||
+    (isCraftQuery ? (/\b(?:en|english)\b/i.test(wikiBase) && !/\/ru\b/i.test(wikiBase) ? "Recipes" : "Рецепты") : undefined);
+
+  const sections: string[] = [];
+  const urlsToFetch = new Set<string>(urls.filter(isFetchablePageUrl));
+  let sourcesCount = 0;
+  let needsPageContent = /крафт|рецепт|как\s+получить|урон|характеристик|описан|ingredient|craft|recipe|stats|details|how\s+to|описан/i.test(
+    task,
+  );
+
+  // 1. MediaWiki batch title resolution (1 request for up to 25 titles!).
+  if (wikiBase && items.length > 0) {
+    const resolved = await resolveMediaWikiTitles(wikiBase, items, { signal });
+    if (resolved && resolved.length > 0) {
+      sourcesCount += 1;
+      const lines: string[] = [`## MediaWiki resolution (${wikiBase})`];
+      let foundCount = 0;
+      for (const r of resolved) {
+        if (r.found && r.url) {
+          foundCount += 1;
+          lines.push(`- ${r.queryTitle} → ${r.canonicalTitle} — ${r.url}`);
+          if (urlsToFetch.size < 8) urlsToFetch.add(r.url);
+        } else if (r.suggestions?.length) {
+          const sug = r.suggestions.map((s) => `${s.title} (${s.url})`).join("; ");
+          lines.push(`- ${r.queryTitle} → not found directly; closest: ${sug}`);
+        } else {
+          lines.push(`- ${r.queryTitle} → not found`);
+        }
+      }
+      sections.push(lines.join("\n"));
+      // If the user only asked for URLs, we still fetch a few pages if they want crafting/details.
+      if (foundCount > 0 && /ссылк|url|link/i.test(task) && !needsPageContent) {
+        needsPageContent = false;
+      } else if (foundCount > 0 && !needsPageContent) {
+        needsPageContent = /информац|факт|что|где|как|какие|список|крафт|гайд|сравн/i.test(task);
+      }
+    } else {
+      // MediaWiki api.php unavailable/blocked — build candidate wiki URLs + fetch in parallel.
+      const cleanBase = wikiBase.replace(/\/+$/, "");
+      const candidates = items.slice(0, 8).map((it) => ({
+        item: it,
+        url: `${cleanBase}/wiki/${encodeURIComponent(it.replace(/ /g, "_"))}`,
+      }));
+      const lines = [`## Direct wiki lookups (${cleanBase})`];
+      await Promise.all(
+        candidates.map(async (c) => {
+          try {
+            const p = await fetchPageText(c.url, {
+              maxChars: 1200,
+              signal,
+              timeoutMs: 8_000,
+              section: effectiveSection,
+            });
+            sourcesCount += 1;
+            if (p.ok) {
+              lines.push(`- ${c.item} → ${p.title || c.item} (${c.url})\n  ${p.text.slice(0, 450)}`);
+            } else {
+              lines.push(`- ${c.item} → ${p.error || "failed"}`);
+            }
+          } catch (e) {
+            if ((e as Error)?.name === "AbortError") throw e;
+            lines.push(`- ${c.item} → ${errMsg(e)}`);
+          }
+        }),
+      );
+      sections.push(lines.join("\n"));
+    }
+  }
+
+  // 2. Parallel page fetches (for explicit URLs, resolved wiki pages when content is needed, or link-following).
+  const shouldFetchPages =
+    urlsToFetch.size > 0 && (urls.length > 0 || needsPageContent || followLinks || sections.length === 0);
+  if (shouldFetchPages) {
+    const targetList = [...urlsToFetch].slice(0, 8);
+    const fetched = await Promise.all(
+      targetList.map(async (u) => {
+        try {
+          if (followLinks) {
+            const fl = await followPageLinks(u, {
+              match: linkFilter,
+              maxLinks: maxFollowLinks,
+              maxCharsPerPage: 1400,
+              signal,
+              timeoutMs: 9_000,
+            });
+            sourcesCount += 1 + fl.followedPages.filter((p) => p.ok).length;
+            if (!fl.ok) return `### ${u}\nError: ${fl.error || "failed"}`;
+            const subPages = fl.followedPages
+              .filter((p) => p.ok && p.text)
+              .map((p) => `#### ${p.title || p.anchorText || p.url} (${p.url})\n${p.text}`)
+              .join("\n\n");
+            return `### ${u}${fl.startTitle ? ` — ${fl.startTitle}` : ""}\n${fl.startText.slice(0, 1800)}${
+              subPages ? `\n\n${subPages}` : ""
+            }`;
+          }
+          const p = await fetchPageText(u, {
+            maxChars: 1500,
+            signal,
+            timeoutMs: 9_000,
+            section: effectiveSection,
+          });
+          sourcesCount += 1;
+          if (!p.ok) return `### ${u}\nError: ${p.error || "failed"}`;
+          return `### ${u}${p.title ? ` — ${p.title}` : ""}\n${p.text}`;
+        } catch (e) {
+          if ((e as Error)?.name === "AbortError") throw e;
+          return `### ${u}\nError: ${errMsg(e)}`;
+        }
+      }),
+    );
+    if (fetched.length > 0) {
+      sections.push(`## Fetched pages (${fetched.length})\n\n${fetched.join("\n\n")}`);
+    }
+  }
+
+  // 3. General web search fallback when we have neither wiki resolution nor fetched pages yet.
+  if (sections.length === 0) {
+    const queries: string[] = [];
+    if (items.length > 0) {
+      for (let i = 0; i < Math.min(items.length, 6); i += 3) {
+        queries.push(items.slice(i, i + 3).join(" "));
+      }
+    } else {
+      queries.push(task.slice(0, 140));
+    }
+    const searchResults = await Promise.all(
+      queries.map(async (q): Promise<{ q: string; hits: WebSearchResult[] }> => {
+        try {
+          const r = await searchWeb(q, 4, signal);
+          return { q, hits: r.ok ? r.results : [] };
+        } catch (e) {
+          if ((e as Error)?.name === "AbortError") throw e;
+          return { q, hits: [] };
+        }
+      }),
+    );
+    const uniqueHits = new Map<string, WebSearchResult>();
+    for (const sr of searchResults) {
+      sourcesCount += sr.hits.length;
+      if (sr.hits.length > 0) {
+        sections.push(formatSearchContext(sr.hits, sr.q));
+        for (const h of sr.hits) {
+          if (!uniqueHits.has(h.url) && isFetchablePageUrl(h.url)) uniqueHits.set(h.url, h);
+        }
+      }
+    }
+    const topUrls = [...uniqueHits.keys()].slice(0, 4);
+    if (topUrls.length > 0 && !signal?.aborted) {
+      const fetched = await Promise.all(
+        topUrls.map(async (u) => {
+          try {
+            const p = await fetchPageText(u, { maxChars: 1400, signal, timeoutMs: 8_000 });
+            sourcesCount += 1;
+            return p.ok ? `### ${u}${p.title ? ` — ${p.title}` : ""}\n${p.text}` : "";
+          } catch (e) {
+            if ((e as Error)?.name === "AbortError") throw e;
+            return "";
+          }
+        }),
+      );
+      const okFetched = fetched.filter(Boolean);
+      if (okFetched.length > 0) {
+        sections.push(`## Top source pages\n\n${okFetched.join("\n\n")}`);
+      }
+    }
+  }
+
+  const evidence = sections.join("\n\n").trim();
+  const distilled = await distillResearchEvidence({
+    task,
+    items,
+    evidence,
+    maxChars,
+    signal,
+  });
+
+  const hostLabel = wikiBase
+    ? (() => {
+        try {
+          return new URL(wikiBase.startsWith("http") ? wikiBase : `https://${wikiBase}`).hostname.replace(/^www\./i, "");
+        } catch {
+          return wikiBase;
+        }
+      })()
+    : "";
+  const scopeLabel = items.length > 0 ? `${items.length} items` : hostLabel || task.slice(0, 40);
+  const researchSummary = `Web research (${sourcesCount} sources): ${scopeLabel}`;
+
+  return {
+    output: distilled,
+    summary: researchSummary,
+    notice: `${tRaw("ai.askQa.webSearch")}: web_research (${sourcesCount})`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Analysis tools (analyze_data & analyze_sources)
+// ---------------------------------------------------------------------------
+
+function normalizeAnalyzeAction(raw: unknown): AnalyzeAction {
+  const s = str(raw).toLowerCase();
+  if (
+    s === "filter_and_rank" ||
+    s === "compare" ||
+    s === "keyword_stats" ||
+    s === "distribution" ||
+    s === "summarize"
+  ) {
+    return s;
+  }
+  if (s === "filter" || s === "rank") return "filter_and_rank";
+  if (s === "table") return "compare";
+  if (s === "skills" || s === "keywords") return "keyword_stats";
+  if (s === "group" || s === "groupby") return "distribution";
+  return "summarize";
+}
+
+function parseInlineDataset(raw: unknown): { title: string; items: DataRecord[]; isJobDataset: boolean } | null {
+  if (typeof raw === "string" && raw.trim()) {
+    const fromJson = extractDatasetFromJson(raw);
+    if (fromJson) return fromJson;
+    // Fallback: newline bullet/CSV-like rows converted into simple { title } records
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^\s*[-*•\d.)]+\s*/, "").trim())
+      .filter((l) => l.length >= 2);
+    if (lines.length >= 2) {
+      return {
+        title: "Text list",
+        items: lines.map((line) => ({ title: line })),
+        isJobDataset: false,
+      };
+    }
+    return null;
+  }
+  if (Array.isArray(raw)) {
+    const objs = raw.filter((x): x is DataRecord => Boolean(x && typeof x === "object" && !Array.isArray(x)));
+    if (objs.length > 0) {
+      return { title: "Inline dataset", items: objs, isJobDataset: objs.some(isJobRecord) };
+    }
+    const strs = raw.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+    if (strs.length > 0) {
+      return { title: "Inline list", items: strs.map((s) => ({ title: s.trim() })), isJobDataset: false };
+    }
+  }
+  if (raw && typeof raw === "object") {
+    return extractDatasetFromJson(JSON.stringify(raw));
+  }
+  return null;
+}
+
+async function analyzeDataTool(args: Record<string, unknown>, signal?: AbortSignal): Promise<ChatToolResult> {
+  const url = str(args.url);
+  const action = normalizeAnalyzeAction(args.action);
+  const query = str(args.query) || undefined;
+  const titleArg = str(args.title) || undefined;
+  const workplaceType = str(args.workplaceType) || undefined;
+  const employmentType = str(args.employmentType) || undefined;
+  const minSalary = num(args.minSalary);
+  const recentDays = num(args.recentDays);
+  const groupBy = str(args.groupBy) || undefined;
+  const fields = Array.isArray(args.fields)
+    ? args.fields.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+    : undefined;
+  const field = str(args.field) || undefined;
+  const minValue = num(args.minValue);
+  const maxValue = num(args.maxValue);
+  const limit = Math.max(1, Math.min(30, num(args.limit) ?? 10));
+
+  let dataset: { title: string; items: DataRecord[]; isJobDataset: boolean } | null = null;
+  const sourceUrl = url || "";
+
+  if (args.data !== undefined && args.data !== null) {
+    dataset = parseInlineDataset(args.data);
+  } else if (url) {
+    const cached = getCachedAnalyzedDataset(url);
+    if (cached) {
+      dataset = { title: cached.title, items: cached.items, isJobDataset: cached.isJobDataset };
+    } else {
+      if (!isFetchablePageUrl(url)) {
+        return { output: `Error: unsupported URL "${url}" (only public http/https URLs)` };
+      }
+      let capturedRaw: { raw: string; pageUrl: string } | null = null;
+      const page = await fetchPageText(url, {
+        maxChars: 2000,
+        maxLinks: 0,
+        signal,
+        timeoutMs: 12_000,
+        onRawJson: (raw, pageUrl) => {
+          capturedRaw = { raw, pageUrl };
+        },
+      });
+      if (capturedRaw) {
+        const ds = extractDatasetFromJson(capturedRaw.raw, capturedRaw.pageUrl);
+        if (ds) {
+          dataset = ds;
+          cacheAnalyzedDataset(url, {
+            url,
+            title: ds.title || page.title || url,
+            items: ds.items,
+            isJobDataset: ds.isJobDataset,
+            fetchedAt: Date.now(),
+          });
+        }
+      }
+      if (!dataset) {
+        if (!page.ok) {
+          return { output: `Error fetching dataset from ${url}: ${page.error || "could not read page"}` };
+        }
+        // Plain-text page fallback: split readable lines into analyzable records
+        const lines = page.text
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^#+\s*/, "").replace(/^\s*[-*•]\s*/, "").trim())
+          .filter((l) => l.length >= 8);
+        if (lines.length === 0) {
+          return { output: `No structured dataset or analyzable lines found at ${url}.` };
+        }
+        dataset = {
+          title: page.title || url,
+          items: lines.map((line) => ({ title: line })),
+          isJobDataset: false,
+        };
+      }
+    }
+  }
+
+  if (!dataset || dataset.items.length === 0) {
+    return {
+      output:
+        "Error: pass either `url` (e.g. 'https://jobs.friend.work/skillbox') or `data` (JSON array/object) to analyze.",
+    };
+  }
+
+  const effectiveTitle = titleArg || dataset.title || sourceUrl || "Dataset";
+  const output = dataset.isJobDataset
+    ? analyzeJobDataset(dataset.items, {
+        title: effectiveTitle,
+        pageUrl: sourceUrl,
+        action,
+        query,
+        workplaceType,
+        employmentType,
+        minSalary: minSalary ?? undefined,
+        recentDays: recentDays ?? undefined,
+        groupBy,
+        limit,
+      })
+    : analyzeGenericDataset(dataset.items, {
+        title: effectiveTitle,
+        pageUrl: sourceUrl,
+        action,
+        query,
+        groupBy,
+        fields,
+        field,
+        minValue: minValue ?? undefined,
+        maxValue: maxValue ?? undefined,
+        limit,
+      });
+
+  const count = dataset.items.length;
+  const shortName = sourceUrl
+    ? (() => {
+        try {
+          const u = new URL(sourceUrl);
+          const seg = decodeURIComponent(u.pathname.replace(/^\/+|\/+$/g, ""));
+          return seg ? `${u.hostname.replace(/^www\./i, "")}/${seg}` : u.hostname.replace(/^www\./i, "");
+        } catch {
+          return effectiveTitle.slice(0, 40);
+        }
+      })()
+    : effectiveTitle.slice(0, 40);
+
+  return {
+    output: truncate(output, MAX_FETCH_OUTPUT),
+    summary: `Analyzed ${count} ${dataset.isJobDataset ? "vacancies" : "items"} (${action}) · ${shortName}`,
+  };
+}
+
+function sanitizeReportNotePath(rawTitle: string): string {
+  const cleaned = rawTitle
+    .replace(/[\\/:*?"<>|#^[\]]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  return normalizePath(cleaned || `AI Analysis ${fmtDate(new Date())}`);
+}
+
+async function analyzeSourcesTool(
+  app: App,
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+  execOpts?: ChatToolExecOptions,
+): Promise<ChatToolResult> {
+  const task = str(args.task);
+  if (!task) return { output: "Error: task is required" };
+  const urls = Array.isArray(args.urls)
+    ? [...new Set(args.urls.filter((u): u is string => typeof u === "string").map((u) => u.trim()).filter(Boolean))].slice(0, 8)
+    : [];
+  const items = Array.isArray(args.items)
+    ? [...new Set(args.items.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean))].slice(0, 20)
+    : [];
+  const wikiBase = str(args.wikiBase) || "";
+  const query = str(args.query) || undefined;
+  const criteria = Array.isArray(args.criteria)
+    ? args.criteria.filter((c): c is string => typeof c === "string" && c.trim().length > 0).map((c) => c.trim())
+    : [];
+  const saveToNote = str(args.saveToNote) || "";
+
+  // Also pull any explicit http(s) URL mentioned in `task` when `urls` wasn't passed.
+  const urlMatchInTask = /https?:\/\/[^\s"'<>()[\]]+/i.exec(task);
+  if (urlMatchInTask && urls.length === 0) {
+    const cleanUrl = urlMatchInTask[0].replace(/[.,;:!?]+$/, "");
+    if (isFetchablePageUrl(cleanUrl)) urls.push(cleanUrl);
+  }
+
+  const sources: SourceExcerpt[] = [];
+  const datasetSections: string[] = [];
+  let totalDatasetItems = 0;
+
+  // 1. Fetch explicit URLs in parallel (handling SPAs & caching full JSON datasets!).
+  if (urls.length > 0) {
+    const fetched = await Promise.all(
+      urls.map(async (u): Promise<{ source?: SourceExcerpt; analysis?: string; count: number }> => {
+        if (!isFetchablePageUrl(u)) return { count: 0 };
+        try {
+          let capturedRaw: { raw: string; pageUrl: string } | null = null;
+          const page = await fetchPageText(u, {
+            maxChars: 3500,
+            query,
+            signal,
+            timeoutMs: 10_000,
+            onRawJson: (raw, pageUrl) => {
+              capturedRaw = { raw, pageUrl };
+            },
+          });
+          if (!page.ok) {
+            return {
+              source: { url: u, title: page.title || u, text: `Error: ${page.error || "failed"}` },
+              count: 0,
+            };
+          }
+          let analysis = "";
+          let count = 0;
+          if (capturedRaw) {
+            const ds = extractDatasetFromJson(capturedRaw.raw, capturedRaw.pageUrl);
+            if (ds) {
+              count = ds.items.length;
+              cacheAnalyzedDataset(u, {
+                url: u,
+                title: ds.title || page.title || u,
+                items: ds.items,
+                isJobDataset: ds.isJobDataset,
+                fetchedAt: Date.now(),
+              });
+              analysis = ds.isJobDataset
+                ? analyzeJobDataset(ds.items, {
+                    title: ds.title || page.title || u,
+                    pageUrl: u,
+                    action: "summarize",
+                    query,
+                  })
+                : analyzeGenericDataset(ds.items, {
+                    title: ds.title || page.title || u,
+                    pageUrl: u,
+                    action: "summarize",
+                    query,
+                  });
+            }
+          }
+          return {
+            source: {
+              url: u,
+              title: page.title || u,
+              text: page.text,
+              viaApi: page.viaApi,
+              rawJson: capturedRaw?.raw,
+            },
+            analysis,
+            count,
+          };
+        } catch (e) {
+          if ((e as Error)?.name === "AbortError") throw e;
+          return { source: { url: u, title: u, text: `Error: ${errMsg(e)}` }, count: 0 };
+        }
+      }),
+    );
+    for (const f of fetched) {
+      if (f.source) sources.push(f.source);
+      if (f.analysis) datasetSections.push(f.analysis);
+      totalDatasetItems += f.count;
+    }
+  }
+
+  // 2. Optional MediaWiki batch items lookup.
+  if (wikiBase && items.length > 0) {
+    const resolved = await resolveMediaWikiTitles(wikiBase, items, { signal });
+    if (resolved) {
+      const toRead = resolved
+        .filter((r): r is typeof r & { url: string } => r.found && Boolean(r.url))
+        .slice(0, 6);
+      const wikiPages = await Promise.all(
+        toRead.map(async (r) => {
+          try {
+            const p = await fetchPageText(r.url, { maxChars: 2000, signal, timeoutMs: 8_000 });
+            return p.ok
+              ? { url: r.url, title: p.title || r.canonicalTitle || r.queryTitle, text: p.text }
+              : null;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const wp of wikiPages) {
+        if (wp) sources.push(wp);
+      }
+    }
+  }
+
+  // 3. Fallback to live web search when no URLs/items produced sources yet.
+  if (sources.length === 0) {
+    try {
+      const searchQ = query ? `${task} ${query}` : task.slice(0, 140);
+      const sr = await searchWeb(searchQ, 5, signal);
+      if (sr.ok && sr.results.length > 0) {
+        const top = sr.results.filter((r) => isFetchablePageUrl(r.url)).slice(0, 3);
+        const pages = await Promise.all(
+          top.map(async (hit) => {
+            try {
+              let capturedRaw: { raw: string; pageUrl: string } | null = null;
+              const p = await fetchPageText(hit.url, {
+                maxChars: 2200,
+                signal,
+                timeoutMs: 9_000,
+                onRawJson: (raw, pageUrl) => {
+                  capturedRaw = { raw, pageUrl };
+                },
+              });
+              if (p.ok) {
+                let analysis = "";
+                let count = 0;
+                if (capturedRaw) {
+                  const ds = extractDatasetFromJson(capturedRaw.raw, capturedRaw.pageUrl);
+                  if (ds) {
+                    count = ds.items.length;
+                    cacheAnalyzedDataset(hit.url, {
+                      url: hit.url,
+                      title: ds.title || p.title || hit.title,
+                      items: ds.items,
+                      isJobDataset: ds.isJobDataset,
+                      fetchedAt: Date.now(),
+                    });
+                    analysis = ds.isJobDataset
+                      ? analyzeJobDataset(ds.items, { title: ds.title || p.title || hit.title, pageUrl: hit.url, action: "summarize", query })
+                      : analyzeGenericDataset(ds.items, { title: ds.title || p.title || hit.title, pageUrl: hit.url, action: "summarize", query });
+                  }
+                }
+                totalDatasetItems += count;
+                if (analysis) datasetSections.push(analysis);
+                return { url: hit.url, title: p.title || hit.title, text: p.text, viaApi: p.viaApi };
+              }
+            } catch {
+              /* keep snippet */
+            }
+            return { url: hit.url, title: hit.title, text: hit.snippet };
+          }),
+        );
+        sources.push(...pages);
+      }
+    } catch (e) {
+      if ((e as Error)?.name === "AbortError") throw e;
+    }
+  }
+
+  const datasetAnalysis = datasetSections.join("\n\n").trim();
+  const discrepancies = detectSourceDiscrepancies(sources);
+
+  // 4. Synthesize structured analytical report via isolated subagent (with deterministic fallback).
+  let report = buildDeterministicAnalysisReport({
+    task,
+    sources,
+    datasetAnalysis,
+    criteria,
+  });
+
+  const runtime = await loadAiRuntime();
+  if (runtime && (sources.length > 0 || datasetAnalysis)) {
+    try {
+      const { streamAiChat } = await import("./aiProvider");
+      const system = [
+        "You are a senior research and data analyst inside an Obsidian plugin.",
+        "Produce a clear, accurate, structured Markdown analytical report in the SAME language as the user's task.",
+        "CRITICAL RULES:",
+        "- NEVER invent, alter, or round differently any exact numbers, counts, percentages, salaries, dates, or URLs from the provided deterministic data analysis and sources.",
+        "- Separate verified facts from analytical conclusions/recommendations.",
+        "- Structure the report cleanly using these sections (adapt naturally if fewer apply):",
+        "  1. ## Краткий вывод (3–5 concrete bullet takeaways with exact numbers)",
+        "  2. ## Ключевые метрики (compact table or exact numbers)",
+        "  3. ## Сравнительная таблица (clean GFM Markdown table)",
+        "  4. ## Навыки, закономерности и расхождения (patterns, gaps, or discrepancies across sources)",
+        "  5. ## Топ рекомендации / релевантные варианты (with exact clickable URLs)",
+        "  6. ## Источники (numbered list of real URLs used)",
+      ].join("\n");
+
+      const userPayload = [
+        `Analytical task: ${task}`,
+        query ? `Focus/filter query: ${query}` : "",
+        criteria.length > 0 ? `Comparison criteria: ${criteria.join(", ")}` : "",
+        datasetAnalysis ? `### EXACT COMPUTED DATASET ANALYTICS (use these numbers verbatim):\n${datasetAnalysis.slice(0, 9000)}` : "",
+        discrepancies ? `### CROSS-SOURCE CHECK:\n${discrepancies}` : "",
+        sources.length > 0
+          ? `### SOURCES (${sources.length}):\n${sources
+              .map((s, i) => `[${i + 1}] ${s.title || s.url} (${s.url})${s.viaApi ? " [via API]" : ""}\n${s.text.slice(0, 2400)}`)
+              .join("\n\n")}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      const synthesized = await streamAiChat(
+        runtime.conn,
+        runtime.reasonModel || runtime.extractModel,
+        [
+          { role: "system", content: system },
+          { role: "user", content: userPayload },
+        ],
+        { signal, think: false, temperature: 0.2, maxTokens: 3072 },
+      );
+      if (synthesized && synthesized.trim().length >= 80) {
+        report = synthesized.trim();
+      }
+    } catch (e) {
+      if ((e as Error)?.name === "AbortError") throw e;
+      // Keep deterministic fallback report
+    }
+  }
+
+  // 5. Optionally persist the analytical report into an Obsidian note.
+  let noteNotice = "";
+  let noteEdit: NoteEditRecord | undefined;
+  let pendingEdit: PendingNoteEdit | undefined;
+  let undoFn: (() => void | Promise<void>) | undefined;
+
+  if (saveToNote) {
+    const noteBase = sanitizeReportNotePath(saveToNote);
+    const targetPath = noteBase.toLowerCase().endsWith(".md") ? noteBase : `${noteBase}.md`;
+    const existing =
+      (app.vault.getAbstractFileByPath(targetPath) as TFileClass | null) ?? findNote(app, noteBase);
+    const bodyContent = `# ${noteBase.replace(/\.md$/i, "")}\n\n_Дата: ${new Date().toISOString().slice(0, 10)}_\n\n${report}\n`;
+    const added = bodyContent.split("\n").length;
+
+    if (execOpts?.dryRunNoteEdits) {
+      pendingEdit = {
+        path: targetPath,
+        action: existing ? "edited" : "created",
+        nextContent: bodyContent,
+        prevContent: undefined,
+        added,
+        removed: 0,
+        warnings: [],
+        preview: `Аналитический отчёт «${noteBase}» (${added} строк)`,
+      };
+      execOpts.pendingEditsBuffer?.set(targetPath, pendingEdit);
+      noteNotice = `\n\n[PLAN — report queued for note "${targetPath}", not saved yet]`;
+    } else {
+      try {
+        if (existing) {
+          const prev = await app.vault.read(existing);
+          const sep = prev.endsWith("\n") ? "\n" : "\n\n";
+          await app.vault.modify(existing, `${prev}${sep}${bodyContent}`);
+          undoFn = async () => {
+            await app.vault.modify(existing, prev);
+          };
+          noteEdit = { path: existing.path, action: "appended", added, removed: 0, warnings: [], undo: undoFn };
+          noteNotice = `\n\nSaved analysis report to note: ${existing.path}`;
+        } else {
+          const folder = targetPath.includes("/") ? targetPath.slice(0, targetPath.lastIndexOf("/")) : "";
+          if (folder) await ensureFolder(app, folder);
+          const createdFile = await app.vault.create(targetPath, bodyContent);
+          undoFn = async () => {
+            const live = app.vault.getAbstractFileByPath(createdFile.path);
+            if (isMdFile(live)) await app.fileManager.trashFile(live);
+          };
+          noteEdit = { path: createdFile.path, action: "created", added, removed: 0, warnings: [], undo: undoFn };
+          noteNotice = `\n\nCreated analysis report note: ${createdFile.path}`;
+        }
+      } catch (e) {
+        noteNotice = `\n\nNote save error (${targetPath}): ${errMsg(e)}`;
+      }
+    }
+  }
+
+  const summaryParts = [
+    `Analyzed ${sources.length} source${sources.length === 1 ? "" : "s"}`,
+    totalDatasetItems > 0 ? `${totalDatasetItems} items` : "",
+    saveToNote ? `→ ${saveToNote}` : "",
+  ].filter(Boolean);
+
+  return {
+    output: truncate(`${report}${noteNotice}`, MAX_FETCH_OUTPUT),
+    summary: summaryParts.join(" · "),
+    notice: saveToNote ? tRaw("ai.tools.noteCreated", { title: saveToNote }) : undefined,
+    noteEdit,
+    pendingEdit,
+    undo: undoFn,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1490,7 +2861,7 @@ async function searchNotesTool(app: App, args: Record<string, unknown>): Promise
 function findNote(app: App, raw: string): TFileClass | null {
   const q = raw.trim().toLowerCase();
   if (!q) return null;
-  const files = app.vault.getMarkdownFiles();
+  const files = app.vault.getMarkdownFiles?.() ?? [];
   const norm = normalizePath(raw.trim());
   const byPath = files.find((f) => f.path === norm || f.path.toLowerCase() === q);
   if (byPath) return byPath;
@@ -1501,13 +2872,133 @@ function findNote(app: App, raw: string): TFileClass | null {
   return null;
 }
 
+function extractHeadingRange(
+  lines: string[],
+  heading: string,
+): { start: number; end: number; title: string } | null {
+  const target = normalizeHeadingKey(heading);
+  if (!target) return null;
+  let start = -1;
+  let startLevel = 0;
+  let title = "";
+  for (const pass of ["exact", "fuzzy"] as const) {
+    const hits: Array<{ i: number; level: number; title: string }> = [];
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^(#{1,6})\s+(.*)$/);
+      if (!m) continue;
+      const key = normalizeHeadingKey(m[2]);
+      const ok =
+        pass === "exact" ? key === target : key.includes(target) || target.includes(key);
+      if (ok) hits.push({ i, level: m[1].length, title: m[2].trim() });
+    }
+    if (hits.length === 1) {
+      start = hits[0].i;
+      startLevel = hits[0].level;
+      title = hits[0].title;
+      break;
+    }
+    if (hits.length > 1) {
+      // Prefer exact match among multiple fuzzy hits.
+      const exact = hits.find((h) => normalizeHeadingKey(h.title) === target);
+      if (exact) {
+        start = exact.i;
+        startLevel = exact.level;
+        title = exact.title;
+        break;
+      }
+    }
+  }
+  if (start < 0) return null;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    const m = lines[i].match(/^(#{1,6})\s+/);
+    if (m && m[1].length <= startLevel) {
+      end = i;
+      break;
+    }
+  }
+  return { start, end, title };
+}
+
 async function readNoteTool(app: App, args: Record<string, unknown>): Promise<ChatToolResult> {
   const query = str(args.path);
   const file = findNote(app, query);
   if (!file) return { output: `Error: no note matches "${query}"` };
+  const maxChars = Math.max(500, Math.min(32000, num(args.maxChars) ?? MAX_NOTE_CHARS));
+  const headingQuery = str(args.heading);
+  const startLineArg = num(args.startLine);
+  const endLineArg = num(args.endLine);
+  const offsetArg = num(args.offset);
   try {
     const content = await app.vault.cachedRead(file);
-    return { output: truncate(`### ${file.path}\n${content.slice(0, MAX_NOTE_CHARS)}`) };
+    const lines = content.split(/\r?\n/);
+    const totalLines = lines.length;
+
+    if (headingQuery) {
+      const range = extractHeadingRange(lines, headingQuery);
+      if (!range) {
+        const headings = lines
+          .map((l) => /^(#{1,6})\s+(.*)$/.exec(l))
+          .filter((m): m is RegExpExecArray => Boolean(m))
+          .map((m) => m[2].trim())
+          .slice(0, 25);
+        const hint = headings.length ? ` Available headings: ${headings.join("; ")}` : "";
+        return { output: `Error: heading "${headingQuery}" not found in ${file.path}.${hint}` };
+      }
+      const sectionLines = lines.slice(range.start, range.end);
+      const sectionText = sectionLines.join("\n");
+      const offset = Math.max(0, Math.min(sectionText.length, offsetArg ?? 0));
+      const chunk = sectionText.slice(offset, offset + maxChars);
+      const truncated = offset + chunk.length < sectionText.length;
+      const header = `### ${file.path} — § ${range.title} (lines ${range.start + 1}–${range.end} of ${totalLines})`;
+      const footer = truncated
+        ? `\n…[truncated: showing chars ${offset}–${offset + chunk.length} of ${sectionText.length}. Call read_note with path="${file.path}", heading="${range.title}", offset=${offset + chunk.length} to continue.]`
+        : "";
+      return {
+        output: `${header}\n${chunk}${footer}`,
+        summary: `Read ${file.basename} § ${range.title} (L${range.start + 1}–${range.end})`,
+      };
+    }
+
+    if (startLineArg !== null || endLineArg !== null) {
+      const start = Math.max(1, Math.min(totalLines, Math.floor(startLineArg ?? 1)));
+      const end = Math.max(start, Math.min(totalLines, Math.floor(endLineArg ?? totalLines)));
+      const sliceText = lines.slice(start - 1, end).join("\n");
+      const chunk = sliceText.slice(0, maxChars);
+      const nextLine =
+        sliceText.length > maxChars
+          ? start + chunk.split("\n").length - 1
+          : end + 1;
+      const truncatedByChars = sliceText.length > maxChars;
+      const moreLines = end < totalLines || truncatedByChars;
+      const header = `### ${file.path} (lines ${start}–${end} of ${totalLines}, ${content.length} chars total)`;
+      const footer = moreLines
+        ? `\n…[truncated: call read_note with path="${file.path}", startLine=${Math.max(start + 1, nextLine)} to continue.]`
+        : "";
+      return {
+        output: `${header}\n${chunk}${footer}`,
+        summary: `Read ${file.basename} (L${start}–${end})`,
+      };
+    }
+
+    const offset = Math.max(0, Math.min(content.length, offsetArg ?? 0));
+    const chunk = content.slice(offset, offset + maxChars);
+    const truncated = offset + chunk.length < content.length;
+    const startLine = offset === 0 ? 1 : content.slice(0, offset).split(/\r?\n/).length;
+    const header =
+      offset > 0 || truncated
+        ? `### ${file.path} (chars ${offset}–${offset + chunk.length} of ${content.length}, starting line ${startLine} of ${totalLines})`
+        : `### ${file.path}`;
+    const footer = truncated
+      ? `\n…[truncated: showing chars ${offset}–${offset + chunk.length} of ${content.length} (lines ${totalLines} total). Call read_note with path="${file.path}", offset=${offset + chunk.length} or startLine=... or heading="..." to read the rest.]`
+      : "";
+    return {
+      output: `${header}\n${chunk}${footer}`,
+      summary:
+        offset > 0 || truncated
+          ? `Read ${file.basename} (from L${startLine})`
+          : `Read ${file.basename}`,
+    };
   } catch (e) {
     return {
       output: `Error reading ${file.path}: ${errMsg(e)}`,
@@ -1541,25 +3032,81 @@ async function ensureFolder(app: App, folder: string): Promise<void> {
   }
 }
 
-async function createNoteTool(app: App, args: Record<string, unknown>): Promise<ChatToolResult> {
+function buildChangePreview(prev: string, next: string): string {
+  const beforeLines = new Set(prev ? prev.split(/\r?\n/) : []);
+  const added = (next ? next.split(/\r?\n/) : [])
+    .filter((l) => l.trim() && !beforeLines.has(l))
+    .slice(0, 4)
+    .map((l) => `+ ${l.trim().slice(0, 100)}`);
+  if (added.length > 0) return added.join("\n");
+  const firstLine = (next || "").split(/\r?\n/).find((l) => l.trim());
+  return firstLine ? firstLine.trim().slice(0, 100) : "";
+}
+
+function formatDiffAndWarnings(added: number, removed: number, warnings: string[]): string {
+  const diffPart = added > 0 || removed > 0 ? ` (+${added} / -${removed} lines)` : "";
+  const warnPart =
+    warnings.length > 0
+      ? `\nIntegrity warnings (${warnings.length}):\n${warnings.map((w) => `- ${w}`).join("\n")}`
+      : "\nIntegrity check: OK (markdown links, tables, and code blocks valid).";
+  return `${diffPart}.${warnPart}`;
+}
+
+async function createNoteTool(
+  app: App,
+  args: Record<string, unknown>,
+  execOpts?: ChatToolExecOptions,
+): Promise<ChatToolResult> {
   const titleRaw = str(args.title);
   if (!titleRaw) return { output: "Error: title is required" };
   const title = safeNoteTitle(titleRaw) || "Untitled";
   const folder = str(args.folder).replace(/^\/+|\/+$/g, "");
   const path = normalizePath(folder ? `${folder}/${title}.md` : `${title}.md`);
-  if (app.vault.getAbstractFileByPath(path)) {
+  if (app.vault.getAbstractFileByPath(path) || execOpts?.pendingEditsBuffer?.has(path)) {
     return { output: `Error: note already exists: ${path}` };
   }
   try {
-    if (folder) await ensureFolder(app, folder);
     const body = str(args.content);
-    const file = await app.vault.create(path, body ? `${body}\n` : "");
+    const nextContent = body ? `${body}\n` : "";
+    const diff = computeLineDiffStats("", nextContent);
+    const integrity = verifyMarkdownNoteIntegrity(nextContent);
+    if (execOpts?.dryRunNoteEdits) {
+      const pending: PendingNoteEdit = {
+        path,
+        action: "created",
+        nextContent,
+        added: diff.added,
+        removed: diff.removed,
+        warnings: integrity.warnings,
+        preview: buildChangePreview("", nextContent),
+      };
+      execOpts.pendingEditsBuffer?.set(path, pending);
+      return {
+        output: `[PLAN — not saved yet] Create note ${path}${formatDiffAndWarnings(diff.added, diff.removed, integrity.warnings)}`,
+        pendingEdit: pending,
+      };
+    }
+    if (folder) await ensureFolder(app, folder);
+    const file = await app.vault.create(path, nextContent);
+    const undoFn = async () => {
+      const live = app.vault.getAbstractFileByPath(file.path);
+      if (live instanceof TFileClass && app.fileManager?.trashFile) {
+        await app.fileManager.trashFile(live);
+      } else if (live) {
+        await app.vault.modify(file, "");
+      }
+    };
     return {
-      output: `Created note: ${file.path}`,
+      output: `Created note: ${file.path}${formatDiffAndWarnings(diff.added, diff.removed, integrity.warnings)}`,
       notice: tRaw("ai.tools.noteCreated", { title: file.path }),
-      undo: async () => {
-        const live = app.vault.getAbstractFileByPath(file.path);
-        if (live instanceof TFileClass) await app.fileManager.trashFile(live);
+      undo: undoFn,
+      noteEdit: {
+        path: file.path,
+        action: "created",
+        added: diff.added,
+        removed: diff.removed,
+        warnings: integrity.warnings,
+        undo: undoFn,
       },
     };
   } catch (e) {
@@ -1567,30 +3114,143 @@ async function createNoteTool(app: App, args: Record<string, unknown>): Promise<
   }
 }
 
-async function appendNoteTool(app: App, args: Record<string, unknown>): Promise<ChatToolResult> {
+async function appendNoteTool(
+  app: App,
+  args: Record<string, unknown>,
+  execOpts?: ChatToolExecOptions,
+): Promise<ChatToolResult> {
   const query = str(args.path);
   const content = str(args.content);
   if (!content) return { output: "Error: content is required" };
+  const buffered = execOpts?.pendingEditsBuffer
+    ? [...execOpts.pendingEditsBuffer.values()].find(
+        (p) => p.path.toLowerCase() === query.replace(/\.md$/i, "").toLowerCase() || p.path.toLowerCase() === query.toLowerCase(),
+      )
+    : undefined;
   const file = findNote(app, query);
-  if (!file) {
+  if (!file && !buffered) {
     return {
       output: `Error: no note matches "${query}" — create it first with create_note`,
     };
   }
+  const targetFile = file;
+  const targetPath = targetFile ? targetFile.path : buffered ? buffered.path : "";
   try {
-    const prev = await app.vault.read(file);
+    const prev = buffered ? buffered.nextContent : targetFile ? await app.vault.read(targetFile) : "";
     const sep = prev && !prev.endsWith("\n") ? "\n" : "";
-    await app.vault.modify(file, `${prev}${sep}${content}\n`);
+    const next = `${prev}${sep}${content}\n`;
+    const diff = computeLineDiffStats(prev, next);
+    const integrity = verifyMarkdownNoteIntegrity(next, prev);
+    if (execOpts?.dryRunNoteEdits) {
+      const pending: PendingNoteEdit = {
+        path: targetPath,
+        action: "appended",
+        nextContent: next,
+        prevContent: buffered ? buffered.prevContent : prev,
+        added: diff.added,
+        removed: diff.removed,
+        warnings: integrity.warnings,
+        preview: buildChangePreview(prev, next),
+      };
+      execOpts.pendingEditsBuffer?.set(targetPath, pending);
+      return {
+        output: `[PLAN — not saved yet] Append to ${targetPath}${formatDiffAndWarnings(diff.added, diff.removed, integrity.warnings)}`,
+        pendingEdit: pending,
+      };
+    }
+    if (!targetFile) return { output: `Error: no note matches "${query}"` };
+    await app.vault.modify(targetFile, next);
+    const undoFn = async () => {
+      await app.vault.modify(targetFile, prev);
+    };
     return {
-      output: `Appended to note: ${file.path}`,
-      notice: tRaw("ai.tools.noteAppended", { title: file.path }),
-      undo: async () => {
-        await app.vault.modify(file, prev);
+      output: `Appended to note: ${targetFile.path}${formatDiffAndWarnings(diff.added, diff.removed, integrity.warnings)}`,
+      notice: tRaw("ai.tools.noteAppended", { title: targetFile.path }),
+      undo: undoFn,
+      noteEdit: {
+        path: targetFile.path,
+        action: "appended",
+        added: diff.added,
+        removed: diff.removed,
+        warnings: integrity.warnings,
+        undo: undoFn,
       },
     };
   } catch (e) {
-    return { output: `Error appending to ${file.path}: ${errMsg(e)}` };
+    return { output: `Error appending to ${targetPath}: ${errMsg(e)}` };
   }
+}
+
+/** Apply a batch of pending Plan → Apply note edits to the vault and return undo + diff records. */
+export async function applyPendingNoteEdits(
+  app: App,
+  pendingEdits: ReadonlyArray<PendingNoteEdit>,
+): Promise<{ applied: NoteEditRecord[]; errors: string[]; undo?: () => Promise<void> }> {
+  const applied: NoteEditRecord[] = [];
+  const errors: string[] = [];
+  const undoStack: Array<() => void | Promise<void>> = [];
+
+  for (const edit of pendingEdits) {
+    try {
+      const existing = app.vault.getAbstractFileByPath(edit.path);
+      if (existing) {
+        const prev = await app.vault.read(existing as TFileClass);
+        if (edit.nextContent !== prev) {
+          await app.vault.modify(existing as TFileClass, edit.nextContent);
+        }
+        const diff = computeLineDiffStats(prev, edit.nextContent);
+        const integrity = verifyMarkdownNoteIntegrity(edit.nextContent, prev);
+        const undoFn = async () => {
+          const live = app.vault.getAbstractFileByPath(edit.path);
+          if (live) await app.vault.modify(live as TFileClass, prev);
+        };
+        undoStack.push(undoFn);
+        applied.push({
+          path: edit.path,
+          action: edit.action,
+          added: diff.added,
+          removed: diff.removed,
+          warnings: integrity.warnings,
+          undo: undoFn,
+        });
+      } else if (edit.action === "created") {
+        const slash = edit.path.lastIndexOf("/");
+        if (slash > 0) await ensureFolder(app, edit.path.slice(0, slash));
+        const created = await app.vault.create(edit.path, edit.nextContent);
+        const diff = computeLineDiffStats("", edit.nextContent);
+        const integrity = verifyMarkdownNoteIntegrity(edit.nextContent);
+        const undoFn = async () => {
+          const live = app.vault.getAbstractFileByPath(created.path);
+          if (live && app.fileManager?.trashFile) {
+            await app.fileManager.trashFile(live as TFileClass);
+          }
+        };
+        undoStack.push(undoFn);
+        applied.push({
+          path: created.path,
+          action: "created",
+          added: diff.added,
+          removed: diff.removed,
+          warnings: integrity.warnings,
+          undo: undoFn,
+        });
+      } else {
+        errors.push(`${edit.path}: note no longer exists`);
+      }
+    } catch (e) {
+      errors.push(`${edit.path}: ${errMsg(e)}`);
+    }
+  }
+
+  const undo =
+    undoStack.length > 0
+      ? async () => {
+          for (const fn of undoStack.reverse()) {
+            await fn();
+          }
+        }
+      : undefined;
+  return { applied, errors, undo };
 }
 
 // ---------------------------------------------------------------------------
@@ -1771,17 +3431,38 @@ function appendHeadingSection(body: string, heading: string, newContent: string)
   return base ? `${base}\n\n${block}\n` : `${block}\n`;
 }
 
-async function editNoteTool(app: App, args: Record<string, unknown>): Promise<ChatToolResult> {
+function findBufferedPendingEdit(
+  buffer: Map<string, PendingNoteEdit> | undefined,
+  query: string,
+): PendingNoteEdit | undefined {
+  if (!buffer) return undefined;
+  const q = query.trim().toLowerCase();
+  const qNoExt = q.replace(/\.md$/i, "");
+  return [...buffer.values()].find((p) => {
+    const pLow = p.path.toLowerCase();
+    return pLow === q || pLow === `${qNoExt}.md` || pLow.replace(/\.md$/i, "") === qNoExt;
+  });
+}
+
+async function editNoteTool(
+  app: App,
+  args: Record<string, unknown>,
+  execOpts?: ChatToolExecOptions,
+): Promise<ChatToolResult> {
   const query = str(args.path);
+  const buffered = findBufferedPendingEdit(execOpts?.pendingEditsBuffer, query);
   const file = findNote(app, query);
-  if (!file) return { output: `Error: no note matches "${query}"` };
+  if (!file && !buffered) return { output: `Error: no note matches "${query}"` };
+  const targetFile = file;
+  const targetPath = targetFile ? targetFile.path : buffered ? buffered.path : "";
   const mode = str(args.mode).toLowerCase() || "replace";
   const content = typeof args.content === "string" ? args.content : "";
   if (mode !== "replace" && !content.trim() && mode !== "section") {
     return { output: "Error: content is required" };
   }
   try {
-    const prev = await app.vault.read(file);
+    const prev = buffered ? buffered.nextContent : targetFile ? await app.vault.read(targetFile) : "";
+    const origForDiff = buffered ? (buffered.prevContent ?? prev) : prev;
     const parsed = parseFrontmatterBlock(prev);
     let next: string;
     if (mode === "replace") {
@@ -1813,18 +3494,144 @@ async function editNoteTool(app: App, args: Record<string, unknown>): Promise<Ch
       return { output: `Error: unknown mode "${mode}"` };
     }
     if (next === prev) {
-      return { output: `No changes for ${file.path} (content already matches).` };
+      return { output: `No changes for ${targetPath} (content already matches).` };
     }
-    await app.vault.modify(file, next);
+    const diff = computeLineDiffStats(prev, next);
+    const totalDiff = computeLineDiffStats(origForDiff, next);
+    const integrity = verifyMarkdownNoteIntegrity(next, origForDiff);
+    if (execOpts?.dryRunNoteEdits) {
+      const pending: PendingNoteEdit = {
+        path: targetPath,
+        action: buffered?.action === "created" ? "created" : "edited",
+        nextContent: next,
+        prevContent: buffered ? buffered.prevContent : prev,
+        added: totalDiff.added,
+        removed: totalDiff.removed,
+        warnings: integrity.warnings,
+        preview: buildChangePreview(prev, next),
+      };
+      execOpts.pendingEditsBuffer?.set(targetPath, pending);
+      return {
+        output: `[PLAN — not saved yet] Edit ${targetPath} (mode=${mode})${formatDiffAndWarnings(diff.added, diff.removed, integrity.warnings)}`,
+        pendingEdit: pending,
+      };
+    }
+    if (!targetFile) return { output: `Error: no note matches "${query}"` };
+    await app.vault.modify(targetFile, next);
+    const undoFn = async () => {
+      await app.vault.modify(targetFile, prev);
+    };
     return {
-      output: `Edited note: ${file.path} (mode=${mode})`,
-      notice: tRaw("ai.tools.noteEdited", { title: file.path }),
-      undo: async () => {
-        await app.vault.modify(file, prev);
+      output: `Edited note: ${targetFile.path} (mode=${mode})${formatDiffAndWarnings(diff.added, diff.removed, integrity.warnings)}`,
+      notice: tRaw("ai.tools.noteEdited", { title: targetFile.path }),
+      undo: undoFn,
+      noteEdit: {
+        path: targetFile.path,
+        action: "edited",
+        added: diff.added,
+        removed: diff.removed,
+        warnings: integrity.warnings,
+        undo: undoFn,
       },
     };
   } catch (e) {
-    return { output: `Error editing ${file.path}: ${errMsg(e)}` };
+    return { output: `Error editing ${targetPath}: ${errMsg(e)}` };
+  }
+}
+
+async function replaceInNoteTool(
+  app: App,
+  args: Record<string, unknown>,
+  execOpts?: ChatToolExecOptions,
+): Promise<ChatToolResult> {
+  const query = str(args.path);
+  const buffered = findBufferedPendingEdit(execOpts?.pendingEditsBuffer, query);
+  const file = findNote(app, query);
+  if (!file && !buffered) return { output: `Error: no note matches "${query}"` };
+  const targetFile = file;
+  const targetPath = targetFile ? targetFile.path : buffered ? buffered.path : "";
+  const rawEdits = Array.isArray(args.edits) ? args.edits : [];
+  if (rawEdits.length === 0) return { output: "Error: edits array is required" };
+
+  const edits = rawEdits
+    .slice(0, 30)
+    .map((item) => {
+      if (!item || typeof item !== "object") return null;
+      const e = item as { find?: unknown; replace?: unknown; all?: unknown };
+      if (typeof e.find !== "string" || !e.find) return null;
+      if (typeof e.replace !== "string") return null;
+      return { find: e.find, replace: e.replace, all: e.all === true };
+    })
+    .filter((e): e is { find: string; replace: string; all: boolean } => e !== null);
+  if (edits.length === 0) return { output: "Error: no valid {find, replace} edits provided" };
+
+  try {
+    const prev = buffered ? buffered.nextContent : targetFile ? await app.vault.read(targetFile) : "";
+    const origForDiff = buffered ? (buffered.prevContent ?? prev) : prev;
+    let next = prev;
+    let applied = 0;
+    const missed: string[] = [];
+    for (const edit of edits) {
+      if (!next.includes(edit.find)) {
+        missed.push(edit.find.slice(0, 60));
+        continue;
+      }
+      if (edit.all) {
+        next = next.split(edit.find).join(edit.replace);
+      } else {
+        next = next.replace(edit.find, () => edit.replace);
+      }
+      applied += 1;
+    }
+    if (applied === 0) {
+      return {
+        output: `No replacements applied in ${targetPath}. Not found (${missed.length}): ${missed.join(" | ")}`,
+      };
+    }
+    const diff = computeLineDiffStats(prev, next);
+    const totalDiff = computeLineDiffStats(origForDiff, next);
+    const integrity = verifyMarkdownNoteIntegrity(next, origForDiff);
+    const missNote =
+      missed.length > 0 ? ` Not found (${missed.length}): ${missed.join(" | ")}` : "";
+    if (execOpts?.dryRunNoteEdits) {
+      const pending: PendingNoteEdit = {
+        path: targetPath,
+        action: buffered?.action === "created" ? "created" : "edited",
+        nextContent: next,
+        prevContent: buffered ? buffered.prevContent : prev,
+        added: totalDiff.added,
+        removed: totalDiff.removed,
+        warnings: integrity.warnings,
+        preview: buildChangePreview(prev, next),
+      };
+      execOpts.pendingEditsBuffer?.set(targetPath, pending);
+      return {
+        output: `[PLAN — not saved yet] Replace in ${targetPath}: ${applied}/${edits.length} replacements.${missNote}${formatDiffAndWarnings(diff.added, diff.removed, integrity.warnings)}`,
+        pendingEdit: pending,
+      };
+    }
+    if (!targetFile) return { output: `Error: no note matches "${query}"` };
+    if (next !== prev) {
+      await app.vault.modify(targetFile, next);
+    }
+    const undoFn = async () => {
+      await app.vault.modify(targetFile, prev);
+    };
+    return {
+      output: `Updated ${targetFile.path}: applied ${applied}/${edits.length} replacements.${missNote}${formatDiffAndWarnings(diff.added, diff.removed, integrity.warnings)}`,
+      notice: tRaw("ai.tools.noteEdited", { title: targetFile.path }),
+      undo: undoFn,
+      noteEdit: {
+        path: targetFile.path,
+        action: "edited",
+        added: diff.added,
+        removed: diff.removed,
+        warnings: integrity.warnings,
+        undo: undoFn,
+      },
+    };
+  } catch (e) {
+    return { output: `Error editing ${targetPath}: ${errMsg(e)}` };
   }
 }
 
@@ -2085,15 +3892,22 @@ async function getActiveNoteTool(app: App, args: Record<string, unknown>): Promi
   if (!file) {
     return { output: "No active markdown note in the workspace." };
   }
-  const previewChars = Math.max(0, Math.min(4000, num(args.previewChars) ?? 1200));
+  const previewChars = Math.max(0, Math.min(16000, num(args.previewChars) ?? 4000));
   let body = "";
+  let totalChars = 0;
   try {
-    body = (await app.vault.cachedRead(file)).slice(0, previewChars);
+    const full = await app.vault.cachedRead(file);
+    totalChars = full.length;
+    body = full.slice(0, previewChars);
   } catch {
     body = "(unreadable)";
   }
+  const tail =
+    totalChars > previewChars
+      ? `\n…[truncated: showing ${previewChars} of ${totalChars} chars. Use read_note with path="${file.path}" to read the rest.]`
+      : "";
   return {
-    output: truncate(`Active note: ${file.path}\n### ${file.path}\n${body}`),
+    output: truncate(`Active note: ${file.path}\n### ${file.path}\n${body}${tail}`),
   };
 }
 
@@ -2847,7 +4661,7 @@ async function extractTasksTool(app: App, args: Record<string, unknown>): Promis
   if (!content.trim()) return { output: `Error: note is empty: ${file.path}` };
 
   const { extractTasksFromNoteStream, computeEndTime } = await import("./OllamaService");
-  const startDate = normalizeAiDate(args.startDate) ?? fmtDate(new Date());
+  const startDate = parseFlexibleAiDate(args.startDate) ?? fmtDate(new Date());
   const projectId = resolveProjectId(str(args.project ?? args.projectName));
   const create = args.create !== false;
 
@@ -2877,6 +4691,7 @@ async function extractTasksTool(app: App, args: Record<string, unknown>): Promis
   }
 
   const createdIds: string[] = [];
+  const createdTasks: ITask[] = [];
   const lines: string[] = [];
   if (create) {
     for (const t of picked) {
@@ -2902,15 +4717,18 @@ async function extractTasksTool(app: App, args: Record<string, unknown>): Promis
         boundNotePath: file.path,
       });
       createdIds.push(created.id);
+      createdTasks.push(created);
       for (const sub of t.subtasks.slice(0, MAX_SUBTASKS)) {
         addChecklistItem(created.id, sub.title);
       }
       lines.push(fmtTaskLine(created));
     }
+    revealAiCreatedTasks(createdTasks);
     return {
       output: truncate(
         [`Extracted ${picked.length} tasks from ${file.path}:`, ...lines].join("\n"),
       ),
+      summary: `Extracted ${picked.length} task${picked.length === 1 ? "" : "s"} from ${file.basename}`,
       notice: tRaw("ai.tools.tasksExtracted", { count: String(createdIds.length) }),
       undo: () => {
         for (const id of createdIds) removeTask(id);
@@ -3046,7 +4864,12 @@ async function summarizeNotesTool(app: App, args: Record<string, unknown>): Prom
 }
 
 /** Execute one tool call. Never throws — errors go back to the model as text. */
-export async function executeChatTool(app: App, call: AiToolCall): Promise<ChatToolResult> {
+export async function executeChatTool(
+  app: App,
+  call: AiToolCall,
+  signal?: AbortSignal,
+  execOpts?: ChatToolExecOptions,
+): Promise<ChatToolResult> {
   const args = call.args ?? {};
   try {
     switch (call.name) {
@@ -3077,11 +4900,13 @@ export async function executeChatTool(app: App, call: AiToolCall): Promise<ChatT
       case "read_note":
         return await readNoteTool(app, args);
       case "create_note":
-        return await createNoteTool(app, args);
+        return await createNoteTool(app, args, execOpts);
       case "append_note":
-        return await appendNoteTool(app, args);
+        return await appendNoteTool(app, args, execOpts);
       case "edit_note":
-        return await editNoteTool(app, args);
+        return await editNoteTool(app, args, execOpts);
+      case "replace_in_note":
+        return await replaceInNoteTool(app, args, execOpts);
       case "set_frontmatter":
         return await setFrontmatterTool(app, args);
       case "delete_note":
@@ -3117,7 +4942,23 @@ export async function executeChatTool(app: App, call: AiToolCall): Promise<ChatT
       case "web_search":
         return await webSearchTool(args);
       case "fetch_page":
-        return await fetchPageTool(args);
+        return await fetchPageTool(args, signal);
+      case "fetch_pages":
+        return await fetchPagesTool(args, signal);
+      case "follow_links":
+        return await followLinksTool(args, signal);
+      case "web_research":
+        return await webResearchTool(args, signal);
+      case "analyze_data":
+        return await analyzeDataTool(args, signal);
+      case "analyze_sources":
+        return await analyzeSourcesTool(app, args, signal, execOpts);
+      case "update_plan": {
+        const steps = normalizePlanSteps(args.steps);
+        return {
+          output: `Plan updated (${steps.length} step${steps.length === 1 ? "" : "s"}).`,
+        };
+      }
       default:
         return { output: `Error: unknown tool "${call.name}"` };
     }

@@ -73,6 +73,10 @@ export interface ISettings {
   userName?: string;
   /** How the AI assistant is named in chat / prompts */
   aiName?: string;
+  /** Creator / author credited when asked who built the assistant. */
+  aiCreatorName?: string;
+  /** Whether the AI addresses the user by `userName` in chat replies (default true). */
+  aiUseUserName?: boolean;
   /** Free-form info about the user for AI context */
   userAbout?: string;
   /** How the AI should talk to the user (tone / style rules) */
@@ -81,6 +85,12 @@ export interface ISettings {
   aiChatStyle?: "open" | "brainstorm" | "advisor";
   /** Plugin-side web search for the chat (Ollama models cannot browse) */
   aiWebSearchEnabled?: boolean;
+  /** Optional Brave Search API key for reliable chat web search. */
+  braveSearchApiKey?: string;
+  /** Optional Tavily Search API key for chat search & research. */
+  tavilyApiKey?: string;
+  /** Optional self-hosted SearXNG base URL for chat web search. */
+  searxngUrl?: string;
   /** Auto-retrieve relevant vault notes into chat context (saves tool-round tokens) */
   aiVaultRetrieveEnabled?: boolean;
   helloShowTasksBtn?: boolean;
@@ -296,6 +306,10 @@ export interface ISettings {
   aiChatEnabled?: boolean;
   /** Model reasoning (thinking) in AI chat: requested on/off and shown live. */
   aiChatThinking?: boolean;
+  /** Preview note edits as a Plan → Apply card before saving to the vault. */
+  aiPlanNoteEdits?: boolean;
+  /** Analyst mode in AI chat: structured metrics, comparisons, cross-source checks & report actions. */
+  aiChatAnalystMode?: boolean;
   /** Chat sampling temperature (0–2). Undefined = 0.4. */
   aiChatTemperature?: number;
   /** Chat nucleus sampling top_p (0–1). Undefined = model default. */
@@ -483,6 +497,8 @@ export const defaultSettings = Object.freeze({
   aiExtractEnabled: true,
   aiChatEnabled: true,
   aiChatThinking: false,
+  aiCreatorName: "",
+  aiUseUserName: true,
   aiChatTemperature: 0.4,
   aiChatTopP: 1,
   aiChatMaxTokens: 0,
@@ -491,6 +507,9 @@ export const defaultSettings = Object.freeze({
   aiChatDisabledTools: [] as string[],
   aiChatStyle: "open" as const,
   aiWebSearchEnabled: true,
+  braveSearchApiKey: "",
+  tavilyApiKey: "",
+  searxngUrl: "",
   aiVaultRetrieveEnabled: true,
   aiSummaryEnabled: true,
   aiSubtasksEnabled: true,
@@ -3494,6 +3513,19 @@ export class CalendarSettingsTab extends PluginSettingTab {
       });
 
     new Setting(container)
+      .setName(tRaw("settings.general.aiCreatorName"))
+      .setDesc(tRaw("settings.general.aiCreatorNameDesc"))
+      .addText((text) => {
+        text
+          .setPlaceholder(tRaw("settings.general.aiCreatorNamePlaceholder"))
+          .setValue(this.plugin.options.aiCreatorName || "")
+          .onChange(async (value) => {
+            await this.plugin.writeOptions({ aiCreatorName: value });
+          });
+        text.inputEl.addClass("mcp-input-lg");
+      });
+
+    new Setting(container)
       .setName(tRaw("settings.general.userAbout"))
       .setDesc(tRaw("settings.general.userAboutDesc"))
       .addTextArea((area) => {
@@ -3505,6 +3537,17 @@ export class CalendarSettingsTab extends PluginSettingTab {
           });
         area.inputEl.rows = 3;
         area.inputEl.addClass("mcp-input-lg");
+      });
+
+    new Setting(container)
+      .setName(tRaw("settings.ai.useUserName"))
+      .setDesc(tRaw("settings.ai.useUserNameDesc"))
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.options.aiUseUserName !== false)
+          .onChange(async (value) => {
+            await this.plugin.writeOptions({ aiUseUserName: value });
+          });
       });
 
     new Setting(container)
@@ -3628,6 +3671,45 @@ export class CalendarSettingsTab extends PluginSettingTab {
       "vaultRetrieve",
       "vaultRetrieveDesc",
     );
+
+    new Setting(container)
+      .setName(tRaw("settings.ai.braveSearchKey"))
+      .setDesc(tRaw("settings.ai.braveSearchKeyDesc"))
+      .addText((text) => {
+        text
+          .setPlaceholder("BSA...")
+          .setValue(this.plugin.options.braveSearchApiKey || "")
+          .onChange(async (value) => {
+            await this.plugin.writeOptions({ braveSearchApiKey: value.trim() });
+          });
+        text.inputEl.addClass("mcp-input-lg");
+      });
+
+    new Setting(container)
+      .setName(tRaw("settings.ai.tavilySearchKey"))
+      .setDesc(tRaw("settings.ai.tavilySearchKeyDesc"))
+      .addText((text) => {
+        text
+          .setPlaceholder("tvly-...")
+          .setValue(this.plugin.options.tavilyApiKey || "")
+          .onChange(async (value) => {
+            await this.plugin.writeOptions({ tavilyApiKey: value.trim() });
+          });
+        text.inputEl.addClass("mcp-input-lg");
+      });
+
+    new Setting(container)
+      .setName(tRaw("settings.ai.searxngUrl"))
+      .setDesc(tRaw("settings.ai.searxngUrlDesc"))
+      .addText((text) => {
+        text
+          .setPlaceholder("http://localhost:8080")
+          .setValue(this.plugin.options.searxngUrl || "")
+          .onChange(async (value) => {
+            await this.plugin.writeOptions({ searxngUrl: value.trim() });
+          });
+        text.inputEl.addClass("mcp-input-lg");
+      });
   }
 
   /** Small helper: toggle with short label, one-line desc. */

@@ -7,6 +7,7 @@ import { getDateUID } from "obsidian-daily-notes-interface";
 import { get } from "svelte/store";
 
 import { tasks } from "./stores";
+import { dateStrFromUID, sameCalendarDayUID } from "./freeSlot";
 import type { ITask } from "./types";
 
 // --- Cached lookup to avoid N store reads per render ---
@@ -31,20 +32,22 @@ function getTaskMap(): Map<string, ITask[]> {
     cachedTasks = current;
     cachedMap = new Map<string, ITask[]>();
     for (const t of current) {
-      // Index by assigned date
-      const arr = cachedMap.get(t.dateUID);
+      // Index by normalized calendar day so "day-YYYY-MM-DD" and "day-YYYY-MM-DDT..." both match
+      const dayKey = dateStrFromUID(t.dateUID) || t.dateUID;
+      const arr = cachedMap.get(dayKey);
       if (arr) {
         arr.push(t);
       } else {
-        cachedMap.set(t.dateUID, [t]);
+        cachedMap.set(dayKey, [t]);
       }
       // Also index by deadline date if different
-      if (t.deadline && t.deadline !== t.dateUID && t.status !== "done") {
-        const dArr = cachedMap.get(t.deadline);
+      if (t.deadline && !sameCalendarDayUID(t.deadline, t.dateUID) && t.status !== "done") {
+        const dlKey = dateStrFromUID(t.deadline) || t.deadline;
+        const dArr = cachedMap.get(dlKey);
         if (dArr) {
           dArr.push(t);
         } else {
-          cachedMap.set(t.deadline, [t]);
+          cachedMap.set(dlKey, [t]);
         }
       }
     }
@@ -54,7 +57,8 @@ function getTaskMap(): Map<string, ITask[]> {
 
 function getMetadataForDate(dateUID: string): IDayMetadata {
   const map = getTaskMap();
-  const dateTasks = map.get(dateUID);
+  const dayKey = dateStrFromUID(dateUID) || dateUID;
+  const dateTasks = map.get(dayKey);
 
   if (!dateTasks || dateTasks.length === 0) {
     return {};
@@ -69,7 +73,7 @@ function getMetadataForDate(dateUID: string): IDayMetadata {
     } else {
       uncompletedCount++;
     }
-    if (t.deadline === dateUID && t.status !== "done") {
+    if (t.deadline && sameCalendarDayUID(t.deadline, dateUID) && t.status !== "done") {
       hasDeadlineOnDate = true;
     }
   }

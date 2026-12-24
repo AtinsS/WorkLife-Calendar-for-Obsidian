@@ -30,15 +30,24 @@ Freelancers, developers, students, and anyone tired of juggling a dozen separate
 | **⚖️ Habits & Weight** | Habits (daily / weekly / monthly), goals, streaks, weight chart |
 | **💰 Finances** | Budget plan, piggy bank, income & expenses, monthly/yearly summaries in Markdown and Excel (.xls) |
 | **📊 Analytics** | 5 tabs: weight, habits + year heatmap, task completion, time & projects, finance |
+| **🤖 Built-in AI Assistant** | AI chat with web search, analysis mode, safe note editing, task planning, step progress, and voice input |
 | **🔔 Notifications** | Local desktop reminders + scheduled phone push & daily digests via ntfy.sh |
 
 Full feature overview → [docs/features.md](docs/features.md)
 
-## 🤖 AI (Ollama / LM Studio / OpenAI)
+## 🤖 Built-in AI Assistant
 
-Runs locally by default (Ollama / LM Studio) or with OpenAI-compatible APIs, supporting one or two role-based models. Extracts tasks, summarizes notes, executes schedule commands, chats with web search and configurable tools, parses expenses, builds workout plans, and includes built-in **voice input** (Vosk / Whisper).
+Works with local models (Ollama / LM Studio) or cloud services (including Xiaomi MiMo and OpenAI), so you are never locked into one provider. Helps right inside Obsidian without switching apps:
 
-Providers, tool calls, voice input, and privacy → [docs/ai.md](docs/ai.md)
+- **Live formatted chat with a clear step plan** — replies are formatted cleanly as they stream in, and for multi-step requests the chat shows expandable steps: what it is doing right now and what has been completed.
+- **Web search and site reading** — searches the web, opens regular pages and modern portals (including JavaScript-built sites like career portals), follows links automatically, and gathers facts from multiple sources.
+- **Analysis mode (`🔬`)** — computes exact numbers, salaries, and frequencies, builds clear comparison tables, highlights differences across sources, saves finished reports into notes, and turns takeaways into tasks.
+- **Safe note editing** — finds, reads, creates, and updates notes with Markdown checks and one-click undo, plus a **«Plan edits»** mode that previews every change and saves only after you confirm.
+- **Tasks, calendar, and daily helpers** — creates tasks (shown right away in both your task list and schedule), turns notes into task lists, builds workout plans, helps track expenses, and splits tasks into subtasks.
+- **Offline voice input** — dictate messages directly in the chat; speech recognition runs locally on your computer.
+- **Built-in `ℹ` guide** — open a quick overview of everything the chat can do, which modes are currently on, and start a new conversation in one click.
+
+Setup, voice input, and privacy details → [docs/ai.md](docs/ai.md)
 
 ## 📦 Installation
 
@@ -53,7 +62,7 @@ Other methods (BRAT, manual) → [docs/install.md](docs/install.md).
 
 - [Installation & setup](docs/install.md)
 - [Full features overview](docs/features.md)
-- [AI (Ollama / LM Studio / OpenAI)](docs/ai.md)
+- [Built-in AI assistant & voice input](docs/ai.md)
 - [Sync, Gist, LAN & ICS calendars](docs/sync.md)
 - [Notifications & ntfy.sh](docs/notifications.md)
 - [Note widgets (`dashboard` / `hello`)](docs/widgets.md)

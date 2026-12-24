@@ -3,9 +3,29 @@ import {
   executeChatTool,
   CHAT_TOOLS,
   CHAT_TOOL_GROUPS,
+  ENABLE_TOOLS_DEFINITION,
+  UPDATE_PLAN_DEFINITION,
   filterEnabledTools,
+  isCasualChatMessage,
+  normalizePlanSteps,
+  selectToolsForTurn,
+  expandToolsForGroups,
+  detectWikiBaseFromText,
+  distillResearchEvidence,
+  applyPendingNoteEdits,
 } from "../aiChatTools";
-import { tasks, projects, checklists, timeLogs, kanbanBoards } from "../../task-tracker/stores";
+import {
+  tasks,
+  projects,
+  checklists,
+  timeLogs,
+  kanbanBoards,
+  selectedDate,
+  activeTab,
+  taskFilter,
+  aiTasksReveal,
+  resetTaskViewStateForTests,
+} from "../../task-tracker/stores";
 import { customEventsStore } from "../customEvents";
 import type { ITask } from "../../task-tracker/types";
 
@@ -50,6 +70,7 @@ describe("CHAT_TOOLS", () => {
         "create_note",
         "append_note",
         "edit_note",
+        "replace_in_note",
         "set_frontmatter",
         "delete_note",
         "rename_move_note",
@@ -68,6 +89,8 @@ describe("CHAT_TOOLS", () => {
         "log_time",
         "web_search",
         "fetch_page",
+        "fetch_pages",
+        "web_research",
       ]),
     );
     for (const t of CHAT_TOOLS) {
@@ -93,6 +116,146 @@ describe("CHAT_TOOL_GROUPS / filterEnabledTools", () => {
     expect(withoutOne).toHaveLength(CHAT_TOOLS.length - 1);
 
     expect(filterEnabledTools(CHAT_TOOLS.map((t) => t.name))).toHaveLength(0);
+  });
+
+  it("narrows tool schemas by request intent and adds enable_tools escape hatch", () => {
+    const webNoteTurn = selectToolsForTurn({
+      userText: "В заметках по террарии найди вики ру и прицепи гиперссылки",
+      hasAttachedNotes: true,
+      webSearchOn: true,
+    });
+    const names = webNoteTurn.tools.map((t) => t.name);
+    expect(webNoteTurn.narrowed).toBe(true);
+    expect(names.length).toBeLessThanOrEqual(Math.floor(CHAT_TOOLS.length / 1.5));
+    expect(names).toContain("read_note");
+    expect(names).toContain("replace_in_note");
+    expect(names).toContain("fetch_pages");
+    expect(names).toContain("follow_links");
+    expect(names).toContain("enable_tools");
+    expect(names).not.toContain("create_workout_plan");
+
+    // Short follow-up inherits prior user intent!
+    const followup = selectToolsForTurn({
+      userText: "работай бро",
+      priorUserTexts: ["В заметках по террарии найди вики ру и прицепи гиперссылки"],
+      hasAttachedNotes: true,
+      webSearchOn: true,
+    });
+    expect(followup.tools.map((t) => t.name)).toContain("fetch_pages");
+    expect(followup.tools.map((t) => t.name)).toContain("replace_in_note");
+
+    // Task/calendar request selects tasks + planning without note/vault/web noise.
+    const taskTurn = selectToolsForTurn({ userText: "добавь задачу на завтра в календарь" });
+    expect(taskTurn.narrowed).toBe(true);
+    expect(taskTurn.tools.map((t) => t.name)).toContain("create_task");
+    expect(taskTurn.tools.map((t) => t.name)).toContain("manage_events");
+    expect(taskTurn.tools.map((t) => t.name)).not.toContain("fetch_page");
+
+    // Pure greetings / thanks / identity questions send ZERO tool schemas (saves ~10k tokens).
+    const greetingTurn = selectToolsForTurn({ userText: "привет" });
+    expect(greetingTurn.narrowed).toBe(true);
+    expect(greetingTurn.tools).toHaveLength(0);
+    expect(isCasualChatMessage("Привет, Влад!")).toBe(true);
+    expect(isCasualChatMessage("Кто тебя создал?")).toBe(true);
+    expect(isCasualChatMessage("Привет, создай задачу на завтра")).toBe(false);
+
+    // Open-ended non-casual prompt keeps full catalog without narrowing, and total schemas stay compact.
+    const openTurn = selectToolsForTurn({ userText: "расскажи подробнее про эту концепцию" });
+    expect(openTurn.narrowed).toBe(false);
+    expect(openTurn.tools).toHaveLength(CHAT_TOOLS.length);
+    expect(JSON.stringify(CHAT_TOOLS).length).toBeLessThan(20000);
+
+    // expandToolsForGroups unlocks the requested group and drops enable_tools once complete.
+    const all = filterEnabledTools();
+    const expanded = expandToolsForGroups(["tasks"], all, webNoteTurn.tools);
+    expect(expanded.addedNames).toContain("create_task");
+    expect(expanded.nextTools.map((t) => t.name)).toContain("create_task");
+    expect(ENABLE_TOOLS_DEFINITION.name).toBe("enable_tools");
+  });
+
+  it("detects MediaWiki base URLs and distills research evidence via subagent helper", async () => {
+    expect(detectWikiBaseFromText("найди на https://terraria.wiki.gg/ru крафт")).toBe(
+      "https://terraria.wiki.gg/ru",
+    );
+    expect(detectWikiBaseFromText("проверь в террария вики ру")).toBe("https://terraria.wiki.gg/ru");
+    expect(detectWikiBaseFromText("обычная задача без вики")).toBeNull();
+
+    let capturedPrompt = "";
+    const out = await distillResearchEvidence({
+      task: "Дай ссылки на Зенит и Калейдоскоп",
+      items: ["Зенит", "Калейдоскоп"],
+      evidence: "## Wiki\n- Зенит: https://terraria.wiki.gg/ru/wiki/Зенит",
+      maxChars: 2000,
+      synthesize: async (_sys, user) => {
+        capturedPrompt = user;
+        return "- Зенит — https://terraria.wiki.gg/ru/wiki/Зенит";
+      },
+    });
+    expect(capturedPrompt).toContain("Зенит");
+    expect(out).toContain("https://terraria.wiki.gg/ru/wiki/Зенит");
+  });
+
+  it("exposes update_plan, keeps it in narrowed turns unless disabled, and normalizes steps", () => {
+    expect(CHAT_TOOLS.map((t) => t.name)).toContain("update_plan");
+    expect(CHAT_TOOL_GROUPS.find((g) => g.id === "planning")?.tools).toContain("update_plan");
+    expect(UPDATE_PLAN_DEFINITION.name).toBe("update_plan");
+
+    const webTurn = selectToolsForTurn({
+      userText: "найди вики ру и прицепи ссылки в заметки",
+      hasAttachedNotes: true,
+      webSearchOn: true,
+    });
+    expect(webTurn.tools.map((t) => t.name)).toContain("update_plan");
+
+    const disabledPlan = selectToolsForTurn({
+      userText: "найди вики ру и прицепи ссылки в заметки",
+      hasAttachedNotes: true,
+      disabledTools: ["update_plan"],
+    });
+    expect(disabledPlan.tools.map((t) => t.name)).not.toContain("update_plan");
+
+    expect(
+      normalizePlanSteps([
+        { id: "1", title: "Прочитать заметки", status: "in_progress", detail: "Маг и Воин" },
+        { title: "   ", status: "pending" },
+        { title: "Добавить ссылки", status: "unknown" },
+      ]),
+    ).toEqual([
+      { id: "1", title: "Прочитать заметки", status: "in_progress", detail: "Маг и Воин" },
+      { id: "s2", title: "Добавить ссылки", status: "pending" },
+    ]);
+
+    expect(
+      normalizePlanSteps([
+        {
+          id: "s1",
+          title: "Собрать вакансии",
+          status: "done",
+          action: "Читаю jobs.friend.work/skillbox",
+          result: "Загружено 117 вакансий, 75 удалённых",
+        },
+        {
+          id: "s2",
+          title: "Сравнить зарплаты",
+          status: "in_progress",
+          action: "Считаю медиану и фильтрую вакансии от 40k",
+        },
+      ]),
+    ).toEqual([
+      {
+        id: "s1",
+        title: "Собрать вакансии",
+        status: "done",
+        action: "Читаю jobs.friend.work/skillbox",
+        result: "Загружено 117 вакансий, 75 удалённых",
+      },
+      {
+        id: "s2",
+        title: "Сравнить зарплаты",
+        status: "in_progress",
+        action: "Считаю медиану и фильтрую вакансии от 40k",
+      },
+    ]);
   });
 });
 
@@ -145,6 +308,77 @@ describe("executeChatTool / create_task", () => {
     });
     expect(res.output).toMatch(/error/i);
     expect(get(tasks)).toHaveLength(0);
+  });
+
+  it("parses relative/flexible dates, undated inbox tasks, and emoji-prefixed projects", async () => {
+    projects.set([
+      {
+        id: "p-work",
+        name: "💼 Работа",
+        color: "#1f618d",
+        icon: "💼",
+        folder: null,
+        archived: false,
+        sortOrder: 0,
+        createdAt: 1,
+      },
+    ]);
+    await executeChatTool(app, {
+      id: "c1",
+      name: "create_task",
+      args: { title: "Планёрка", date: "25.12.2026", project: "Работа", time: "11:00" },
+    });
+    await executeChatTool(app, {
+      id: "c2",
+      name: "create_task",
+      args: { title: "Идея без даты", undated: true },
+    });
+    const all = get(tasks);
+    expect(all[0]).toMatchObject({
+      title: "Планёрка",
+      dateUID: "day-2026-12-25",
+      projectId: "p-work",
+      scheduledTime: "11:00",
+    });
+    expect(all[1]).toMatchObject({
+      title: "Идея без даты",
+      dateUID: "",
+    });
+  });
+
+  it("reveals AI-created tasks in the task list despite stale dateUID, status tab, or project filter", async () => {
+    resetTaskViewStateForTests();
+    // Simulate Obsidian runtime: selectedDate has TZ suffix, activeTab is "done", project filter is unrelated
+    selectedDate.set("day-2026-12-20T00:00:00+03:00");
+    activeTab.set("done");
+    taskFilter.set({ projectId: "other-proj" });
+
+    await executeChatTool(app, {
+      id: "r1",
+      name: "create_task",
+      args: { title: "Подготовить отчёт", date: "2026-12-25" },
+    });
+
+    expect(get(activeTab)).toBe("all");
+    expect(get(taskFilter).projectId).toBeNull();
+    expect(get(selectedDate)).toBe("day-2026-12-25");
+    expect(get(aiTasksReveal)?.dates).toEqual(["2026-12-25"]);
+
+    // Multi-day batch switches to «Все задачи» (selectedDate = null) so all days are visible
+    await executeChatTool(app, {
+      id: "r2",
+      name: "create_task",
+      args: { title: "Задача на субботу", date: "2026-12-26" },
+    });
+    selectedDate.set("day-2026-12-25");
+    const t1 = get(tasks)[0];
+    const t2 = get(tasks)[1];
+    resetTaskViewStateForTests();
+    selectedDate.set("day-2026-12-20T00:00:00+03:00");
+    const { revealAiCreatedTasks } = await import("../../task-tracker/stores");
+    revealAiCreatedTasks([t1, t2]);
+    expect(get(selectedDate)).toBeNull();
+    expect(get(aiTasksReveal)?.dates).toEqual(["2026-12-25", "2026-12-26"]);
   });
 });
 
@@ -401,6 +635,79 @@ describe("executeChatTool / notes", () => {
     });
     expect(res.output).toContain("Talk about roadmap.");
   });
+
+  it("reads notes longer than 4000 chars and supports offset, line range, and heading", async () => {
+    const longNote = [
+      "# Guide",
+      "## Weapons",
+      ...Array.from({ length: 80 }, (_, i) => `- Weapon ${i + 1}: ${"x".repeat(60)}`),
+      "## Armor",
+      "- Spooky armor\n- Stardust armor",
+      "## Accessories",
+      "- Celestial shell",
+    ].join("\n");
+    const files = [{ path: "Guide.md", basename: "Guide", extension: "md", stat: { mtime: 1 } }];
+    const app = {
+      vault: {
+        getMarkdownFiles: () => files,
+        cachedRead: () => Promise.resolve(longNote),
+      },
+    } as never;
+
+    // Reads past the old 4000-char ceiling by default.
+    const full = await executeChatTool(app, {
+      id: "1",
+      name: "read_note",
+      args: { path: "Guide.md" },
+    });
+    expect(full.output).toContain("Spooky armor");
+    expect(full.output).toContain("Celestial shell");
+
+    // Small maxChars returns an actionable offset hint and offset reads the remainder.
+    const part1 = await executeChatTool(app, {
+      id: "2",
+      name: "read_note",
+      args: { path: "Guide.md", maxChars: 600 },
+    });
+    expect(part1.output).toContain("truncated:");
+    expect(part1.output).toContain("offset=600");
+
+    const part2 = await executeChatTool(app, {
+      id: "3",
+      name: "read_note",
+      args: { path: "Guide.md", offset: longNote.indexOf("## Armor") },
+    });
+    expect(part2.output).toContain("Spooky armor");
+    expect(part2.output).toContain("Celestial shell");
+
+    // Line range read.
+    const ranged = await executeChatTool(app, {
+      id: "4",
+      name: "read_note",
+      args: { path: "Guide.md", startLine: 1, endLine: 3 },
+    });
+    expect(ranged.output).toContain("Weapon 1");
+    expect(ranged.output).not.toContain("Spooky armor");
+
+    // Heading section read (including subsections).
+    const byHeading = await executeChatTool(app, {
+      id: "5",
+      name: "read_note",
+      args: { path: "Guide.md", heading: "Armor" },
+    });
+    expect(byHeading.output).toContain("Spooky armor");
+    expect(byHeading.output).toContain("Stardust armor");
+    expect(byHeading.output).not.toContain("Weapon 1");
+
+    // Missing heading lists available headings.
+    const missing = await executeChatTool(app, {
+      id: "6",
+      name: "read_note",
+      args: { path: "Guide.md", heading: "Nonexistent" },
+    });
+    expect(missing.output).toMatch(/not found/i);
+    expect(missing.output).toContain("Armor");
+  });
 });
 
 describe("executeChatTool / smoke", () => {
@@ -439,6 +746,7 @@ describe("executeChatTool / smoke", () => {
       create_note: { title: "Smoke note", folder: "Smoke" },
       append_note: { path: "x", content: "more text" },
       edit_note: { path: "x", content: "new body", mode: "replace" },
+      replace_in_note: { path: "x", edits: [{ find: "a", replace: "b" }] },
       set_frontmatter: { path: "x", set: { status: "open" } },
       delete_note: { path: "x", confirm: true },
       rename_move_note: { path: "x", newPath: "y.md" },
@@ -833,6 +1141,75 @@ describe("executeChatTool / vault tools", () => {
     expect(out).toContain("## Nope");
     expect(out).toContain("x");
     expect(out).toContain("# A");
+  });
+
+  it("replace_in_note applies multiple targeted replacements in one call with undo", async () => {
+    const original = "| Оружие | Урон |\n| Зенит | 190 |\n| Калейдоскоп | 175 |\n";
+    const { app, files } = makeVaultApp({ "Guide.md": original });
+    const res = await executeChatTool(app, {
+      id: "1",
+      name: "replace_in_note",
+      args: {
+        path: "Guide.md",
+        edits: [
+          { find: "| Зенит |", replace: "| [Зенит](https://terraria.wiki.gg/ru/wiki/Зенит) |" },
+          { find: "| Калейдоскоп |", replace: "| [Калейдоскоп](https://terraria.wiki.gg/ru/wiki/Калейдоскоп) |" },
+          { find: "| Отсутствует |", replace: "| x |" },
+        ],
+      },
+    });
+    expect(res.output).toContain("applied 2/3");
+    expect(res.output).toContain("Not found (1)");
+    expect(files.get("Guide.md")).toContain("[Зенит](https://terraria.wiki.gg/ru/wiki/Зенит)");
+    expect(files.get("Guide.md")).toContain("[Калейдоскоп](https://terraria.wiki.gg/ru/wiki/Калейдоскоп)");
+    await res.undo?.();
+    expect(files.get("Guide.md")).toBe(original);
+  });
+
+  it("reports markdown integrity warnings after bad edits and supports dry-run Plan -> Apply", async () => {
+    const original = "| Item | Link |\n| --- | --- |\n| Zenith | - |\n";
+    const { app, files } = makeVaultApp({ "Table.md": original });
+
+    // Bad edit introduces broken table column count and broken URL space — surfaced in output & noteEdit.warnings.
+    const bad = await executeChatTool(app, {
+      id: "bad1",
+      name: "replace_in_note",
+      args: {
+        path: "Table.md",
+        edits: [{ find: "| Zenith | - |", replace: "| Zenith | [Zenith](https://a.test/bad url) | extra |" }],
+      },
+    });
+    expect(bad.noteEdit?.path).toBe("Table.md");
+    expect(bad.noteEdit?.warnings.length).toBeGreaterThan(0);
+    expect(bad.output).toContain("Integrity warnings");
+
+    // Restore and test Plan -> Apply (dryRunNoteEdits: true) does not write until applied.
+    files.set("Table.md", original);
+    const buffer = new Map();
+    const planned = await executeChatTool(
+      app,
+      {
+        id: "plan1",
+        name: "replace_in_note",
+        args: {
+          path: "Table.md",
+          edits: [{ find: "| Zenith | - |", replace: "| Zenith | [Zenith](https://terraria.wiki.gg/ru/wiki/Zenith) |" }],
+        },
+      },
+      undefined,
+      { dryRunNoteEdits: true, pendingEditsBuffer: buffer },
+    );
+    expect(files.get("Table.md")).toBe(original);
+    expect(planned.pendingEdit?.path).toBe("Table.md");
+    expect(planned.pendingEdit?.added).toBe(1);
+    expect(planned.output).toContain("[PLAN");
+
+    const res = await applyPendingNoteEdits(app, [...buffer.values()]);
+    expect(res.applied).toHaveLength(1);
+    expect(res.errors).toEqual([]);
+    expect(files.get("Table.md")).toContain("[Zenith](https://terraria.wiki.gg/ru/wiki/Zenith)");
+    await res.undo?.();
+    expect(files.get("Table.md")).toBe(original);
   });
 
   it("set_frontmatter updates and removes keys", async () => {

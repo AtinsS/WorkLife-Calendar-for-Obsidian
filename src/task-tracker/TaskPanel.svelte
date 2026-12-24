@@ -11,7 +11,9 @@
     createNextRecurringInstance, clearAllRecurringTasks, clearRecurringByProject, clearRecurringByName,
     resetTaskTimer, updateRecurringSeries,
     carryOverOverdueTasks,
+    aiTasksReveal, clearAiTasksReveal,
   } from "./stores";
+  import { sameCalendarDayUID, dateStrFromUID } from "./freeSlot";
   import TaskItem from "./TaskItem.svelte";
   import { requestTaskDeletion } from "./taskDeletion";
   import KanbanTabs from "./KanbanTabs.svelte";
@@ -58,6 +60,8 @@
 
   let showRecurringRoot = false;
   let recurringPanel: "clear" | "edit" | null = null;
+  let dismissedRevealAt = 0;
+  let lastHandledRevealAt = 0;
 
   $: currentDate = $selectedDate;
   $: inboxMode = $activeTab === "inbox";
@@ -68,37 +72,50 @@
   $: allTasksForDate = inboxMode
     ? $tasks.filter((t) => !t.dateUID || !/(\d{4}-\d{2}-\d{2})/.test(t.dateUID))
     : currentDate
-      ? $tasks.filter((t) => t.dateUID === currentDate)
+      ? $tasks.filter((t) => sameCalendarDayUID(t.dateUID, currentDate))
       : $tasks;
 
   // Day navigation
   function prevDay() {
     if (!currentDate) return;
     if ($activeTab === "inbox") activeTab.set("all");
-    const match = currentDate.match(/^day-(\d{4}-\d{2}-\d{2})/);
-    if (!match) return;
-    const m = moment(match[1]).subtract(1, "day");
-    selectedDate.set(getDateUID(m, "day"));
+    const dayStr = dateStrFromUID(currentDate);
+    if (!dayStr) return;
+    const m = moment(dayStr, "YYYY-MM-DD", true);
+    if (!m.isValid()) return;
+    clearAiTasksReveal();
+    selectedDate.set(getDateUID(m.subtract(1, "day"), "day"));
   }
 
   function nextDay() {
     if (!currentDate) return;
     if ($activeTab === "inbox") activeTab.set("all");
-    const match = currentDate.match(/^day-(\d{4}-\d{2}-\d{2})/);
-    if (!match) return;
-    const m = moment(match[1]).add(1, "day");
-    selectedDate.set(getDateUID(m, "day"));
+    const dayStr = dateStrFromUID(currentDate);
+    if (!dayStr) return;
+    const m = moment(dayStr, "YYYY-MM-DD", true);
+    if (!m.isValid()) return;
+    clearAiTasksReveal();
+    selectedDate.set(getDateUID(m.add(1, "day"), "day"));
   }
 
   function goToday() {
     if ($activeTab === "inbox") activeTab.set("all");
+    clearAiTasksReveal();
     selectedDate.set(getDateUID(moment(), "day"));
   }
 
   /** Clicking «Все задачи» shows every task in the vault regardless of date. */
   function showAllTasksEverywhere() {
     if ($activeTab === "inbox") activeTab.set("all");
+    clearAiTasksReveal();
     selectedDate.set(null);
+  }
+
+  /** Reset status/project/search filters so matching tasks become visible again. */
+  function clearAllTaskFilters() {
+    activeTab.set("all");
+    taskFilter.update((f) => ({ ...f, projectId: null }));
+    searchQuery = "";
   }
 
   /** Single sort toggle: defaults to "time", switches between "time" and "priority". */
@@ -121,6 +138,23 @@
     if (tgt?.tagName === "INPUT" || tgt?.tagName === "TEXTAREA" || tgt?.isContentEditable) return;
     if (e.key === "Enter" || e.key === " ") goToday();
   }
+
+  $: if ($aiTasksReveal && $aiTasksReveal.at !== lastHandledRevealAt) {
+    lastHandledRevealAt = $aiTasksReveal.at;
+    if (searchQuery.trim()) {
+      const q = searchQuery.trim().toLowerCase();
+      const anyMatch = $tasks.some(
+        (t) => $aiTasksReveal?.taskIds.includes(t.id) && t.title.toLowerCase().includes(q),
+      );
+      if (!anyMatch) searchQuery = "";
+    }
+  }
+
+  $: activeReveal =
+    $aiTasksReveal && $aiTasksReveal.at > dismissedRevealAt ? $aiTasksReveal : null;
+  $: activeRevealCount = activeReveal
+    ? $tasks.filter((t) => activeReveal.taskIds.includes(t.id)).length
+    : 0;
 
   $: filteredTasks = allTasksForDate.filter((t) => {
     if ($taskFilter.projectId && t.projectId !== $taskFilter.projectId) return false;
@@ -146,6 +180,11 @@
     : sortTasksChronologically(filteredTasks);
   $: totalCount = allTasksForDate.length;
   $: doneCount = allTasksForDate.filter((t) => t.status === "done").length;
+  $: allVaultTasksCount = $tasks.length;
+  $: allTasksPillBadge = showAllDates ? totalCount : allVaultTasksCount;
+  $: hiddenByFilterCount = Math.max(0, allTasksForDate.length - filteredTasks.length);
+  $: hiddenByDateCount = !showAllDates ? Math.max(0, allVaultTasksCount - allTasksForDate.length) : 0;
+  $: canCelebrateEmpty = hasTasksForView && !inboxMode && !searchQuery && !activeProject && $activeTab === "all" && doneCount > 0;
 
   // ── События выбранного дня: ICS-подписки + «Мои события» ──
   interface DayEventRow {
@@ -700,8 +739,8 @@
           <path d="M2.5 4h11M2.5 8h11M2.5 12h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
         </svg>
         <span>{$t("tasks.panel.allTasks")}</span>
-        {#if totalCount > 0}
-          <span class="task-mode-badge">{totalCount}</span>
+        {#if allTasksPillBadge > 0}
+          <span class="task-mode-badge">{allTasksPillBadge}</span>
         {/if}
       </button>
 
@@ -746,8 +785,34 @@
   <!-- ═══════ ROW 3: MINI-KANBAN (STATUS TABS) ═══════ -->
   <KanbanTabs />
 
-  <!-- ═══════ BODY: EVENTS + TASK CARDS + COMPLETION STATE ═══════ -->
+  <!-- ═══════ BODY: AI REVEAL + EVENTS + TASK CARDS + COMPLETION STATE ═══════ -->
   <div class="task-tracker-body">
+    {#if activeReveal && activeRevealCount > 0}
+      <div class="task-ai-reveal-bar" role="status">
+        <span class="task-ai-reveal-text">
+          {$t("tasks.panel.aiTasksRevealed", { count: String(activeRevealCount) })}
+        </span>
+        <div class="task-ai-reveal-actions">
+          {#if !showAllDates && !inboxMode && allVaultTasksCount > activeRevealCount}
+            <button
+              type="button"
+              class="task-ai-reveal-link"
+              on:click={showAllTasksEverywhere}
+            >
+              {$t("tasks.panel.showAllTasksNow", { count: String(allVaultTasksCount) })}
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="task-ai-reveal-close"
+            on:click={() => { dismissedRevealAt = activeReveal.at; }}
+            title={$t("common.close")}
+            aria-label={$t("common.close")}
+          >×</button>
+        </div>
+      </div>
+    {/if}
+
     {#if dayEvents.length > 0}
       <div class="task-tracker-events" role="region" aria-label={$t("tasks.panel.events")}>
         <div class="task-events-header">
@@ -774,7 +839,7 @@
 
     <div class="task-tracker-list">
       {#if filteredTasks.length === 0}
-        {#if hasTasksForView && !inboxMode && !searchQuery && !activeProject}
+        {#if canCelebrateEmpty}
           <div class="task-tracker-empty-celebrate">
             <div class="celebrate-ring" aria-hidden="true">
               <span class="celebrate-spark spark-1">✦</span>
@@ -789,13 +854,38 @@
             </div>
             <div class="celebrate-title">{$t("tasks.panel.emptyDoneToday")}</div>
             <div class="celebrate-subtitle">{$t("tasks.panel.emptyDoneSubtitle")}</div>
+            {#if hiddenByDateCount > 0}
+              <button type="button" class="empty-cta" on:click={showAllTasksEverywhere}>
+                {$t("tasks.panel.showAllTasksNow", { count: String(allVaultTasksCount) })}
+              </button>
+            {/if}
           </div>
         {:else}
           <div class="task-tracker-empty">
             <div class="empty-illustration">{inboxMode ? "📥" : "✅"}</div>
             <div class="empty-title">{inboxMode ? $t("tasks.kanban.inbox") : $t("tasks.panel.empty")}</div>
-            <div class="empty-subtitle">{inboxMode ? $t("tasks.panel.emptyInboxHint") : $t("tasks.panel.emptyHint")}</div>
-            <button class="empty-cta" on:click={openCreateTask}>+ {$t("tasks.modal.newTask")}</button>
+            <div class="empty-subtitle">
+              {#if hiddenByFilterCount > 0}
+                {$t("tasks.panel.emptyHiddenByFilter", { count: String(hiddenByFilterCount) })}
+              {:else if inboxMode}
+                {$t("tasks.panel.emptyInboxHint")}
+              {:else if hiddenByDateCount > 0}
+                {$t("tasks.panel.emptyHiddenByDate", { count: String(hiddenByDateCount) })}
+              {:else}
+                {$t("tasks.panel.emptyHint")}
+              {/if}
+            </div>
+            {#if hiddenByFilterCount > 0}
+              <button type="button" class="empty-cta" on:click={clearAllTaskFilters}>
+                {$t("tasks.panel.resetFiltersShowAll", { count: String(allTasksForDate.length) })}
+              </button>
+            {:else if hiddenByDateCount > 0}
+              <button type="button" class="empty-cta" on:click={showAllTasksEverywhere}>
+                {$t("tasks.panel.showAllTasksNow", { count: String(allVaultTasksCount) })}
+              </button>
+            {:else}
+              <button type="button" class="empty-cta" on:click={openCreateTask}>+ {$t("tasks.modal.newTask")}</button>
+            {/if}
           </div>
         {/if}
       {:else if showAllDates && sortMode === "time"}
