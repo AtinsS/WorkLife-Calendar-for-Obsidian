@@ -33,7 +33,17 @@ import {
   installWhisperStack,
   notifyInstallResult,
 } from "./services/sttInstall";
-import { checkForPluginUpdate, fetchLatestRelease, openPluginRelease, compareVersions, pluginUpdateInfo } from "./services/updateCheck";
+import {
+  checkForPluginUpdate,
+  fetchLatestRelease,
+  openPluginRelease,
+  updatePluginNow,
+  getCachedRelease,
+  compareVersions,
+  pluginUpdateInfo,
+  type LatestRelease,
+} from "./services/updateCheck";
+import { errorMessage } from "./utils/sanitize";
 import {
   type ICalendarSubscription,
   subscriptionStatus,
@@ -863,10 +873,63 @@ export class CalendarSettingsTab extends PluginSettingTab {
         });
       })
       .addButton((btn) => {
+        let updating = false;
         const setEnabled = (enabled: boolean) => {
+          if (updating) return;
           btn.setDisabled(!enabled);
           btn.buttonEl.toggleClass("is-disabled", !enabled);
           btn.buttonEl.toggleClass("mod-cta", enabled);
+          btn.setButtonText(tRaw("settings.update.updateNow"));
+        };
+        setEnabled(Boolean(get(pluginUpdateInfo).version));
+        const unsub = pluginUpdateInfo.subscribe((info) => {
+          setEnabled(Boolean(info.version));
+        });
+        btn.onClick(async () => {
+          if (btn.disabled || updating) return;
+          updating = true;
+          btn.setDisabled(true);
+          btn.setButtonText(tRaw("settings.update.updating"));
+          try {
+            let latest: LatestRelease | null = null;
+            try {
+              latest = (await fetchLatestRelease()) ?? getCachedRelease();
+            } catch {
+              latest = getCachedRelease();
+            }
+            const current = this.plugin.manifest.version;
+            if (!latest) {
+              new Notice(tRaw("settings.update.checkFailed"));
+              return;
+            }
+            if (compareVersions(latest.version, current) <= 0) {
+              pluginUpdateInfo.set({ version: null });
+              new Notice(tRaw("settings.update.upToDate", { version: current }));
+              return;
+            }
+            const result = await updatePluginNow(this.plugin, latest);
+            if (result.ok) {
+              new Notice(tRaw("settings.update.updateSuccess", { version: latest.version }));
+              if (result.error === "reload-required") {
+                new Notice(tRaw("settings.update.reloadRequired"));
+              }
+            } else {
+              new Notice(`${tRaw("settings.update.updateFailed")}: ${result.error || ""}`);
+            }
+          } catch (e) {
+            new Notice(`${tRaw("settings.update.updateFailed")}: ${errorMessage(e)}`);
+          } finally {
+            updating = false;
+            setEnabled(Boolean(get(pluginUpdateInfo).version));
+          }
+        });
+        void unsub;
+      })
+      .addButton((btn) => {
+        const setEnabled = (enabled: boolean) => {
+          btn.setDisabled(!enabled);
+          btn.buttonEl.toggleClass("is-disabled", !enabled);
+          btn.buttonEl.toggleClass("mod-cta", false);
           btn.setButtonText(tRaw("settings.update.openRelease"));
         };
         setEnabled(Boolean(get(pluginUpdateInfo).version));
@@ -876,13 +939,19 @@ export class CalendarSettingsTab extends PluginSettingTab {
         btn.onClick(async () => {
           if (btn.disabled) return;
           try {
-            const latest = await fetchLatestRelease();
+            let latest: LatestRelease | null = null;
+            try {
+              latest = (await fetchLatestRelease()) ?? getCachedRelease();
+            } catch {
+              latest = getCachedRelease();
+            }
             const current = this.plugin.manifest.version;
             if (!latest) {
               new Notice(tRaw("settings.update.checkFailed"));
               return;
             }
             if (compareVersions(latest.version, current) <= 0) {
+              pluginUpdateInfo.set({ version: null });
               new Notice(tRaw("settings.update.upToDate", { version: current }));
               return;
             }

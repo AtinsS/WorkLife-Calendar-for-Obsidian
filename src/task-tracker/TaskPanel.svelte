@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { get } from "svelte/store";
+  import { Notice } from "obsidian";
   import type { App } from "obsidian";
   import moment from "moment";
   import { getDateUID } from "obsidian-daily-notes-interface";
@@ -20,10 +21,19 @@
   import TimeLogsModal from "./TimeLogsModal.svelte";
   import { TaskModal } from "./TaskModal";
   import { ProjectModal } from "./ProjectModal";
-  import { t, locale } from "../i18n";
+  import { t, tRaw, locale } from "../i18n";
   import { formatDayLabel } from "../utils/moment";
+  import { errorMessage } from "../utils/sanitize";
   import { settings } from "../ui/stores";
-  import { pluginUpdateInfo, openPluginRelease, fetchLatestRelease } from "../services/updateCheck";
+  import {
+    pluginUpdateInfo,
+    openPluginRelease,
+    fetchLatestRelease,
+    updatePluginNow,
+    compareVersions,
+    getCachedRelease,
+    type LatestRelease,
+  } from "../services/updateCheck";
   import { collectAllCalendarOccurrences, customEventsStore, type ICustomEvent } from "../services/customEvents";
   import { subscriptionCalendars, type ICalendarSubscription } from "../services/calendarSubscriptions";
   import type { IcsCalendar } from "../services/icsFeed";
@@ -496,24 +506,77 @@
   }
 
   let currentPluginVersion = "";
-  onMount(() => {
-    const plugin = (appInstance as unknown as {
-      plugins?: { getPlugin?: (id: string) => { manifest?: { version?: string } } | undefined };
+  let updatingPlugin = false;
+
+  function getPluginInstance(): import("../main").default | undefined {
+    return (appInstance as unknown as {
+      plugins?: { getPlugin?: (id: string) => import("../main").default | undefined };
     }).plugins?.getPlugin?.("worklife-calendar");
-    currentPluginVersion = plugin?.manifest?.version || "";
+  }
+
+  onMount(() => {
+    currentPluginVersion = getPluginInstance()?.manifest?.version || "";
   });
 
   async function openLatestRelease() {
     try {
-      const latest = await fetchLatestRelease();
+      const latest = (await fetchLatestRelease()) ?? getCachedRelease();
       if (latest) {
         openPluginRelease(latest);
         return;
       }
     } catch {
-      /* fall through to releases page */
+      const cached = getCachedRelease();
+      if (cached) {
+        openPluginRelease(cached);
+        return;
+      }
     }
     window.open("https://github.com/AtinsS/WorkLife-Calendar-for-Obsidian/releases", "_blank", "noopener,noreferrer");
+  }
+
+  async function runPluginUpdate() {
+    if (updatingPlugin) return;
+    updatingPlugin = true;
+    try {
+      const plugin = getPluginInstance();
+      if (!plugin) {
+        new Notice(tRaw("settings.update.updateFailed"));
+        return;
+      }
+      let latest: LatestRelease | null = null;
+      try {
+        latest = (await fetchLatestRelease()) ?? getCachedRelease();
+      } catch {
+        latest = getCachedRelease();
+      }
+      if (!latest) {
+        new Notice(tRaw("settings.update.checkFailed"));
+        return;
+      }
+      const current = plugin.manifest.version;
+      if (compareVersions(latest.version, current) <= 0) {
+        currentPluginVersion = current;
+        pluginUpdateInfo.set({ version: null });
+        new Notice(tRaw("settings.update.upToDate", { version: current }));
+        return;
+      }
+      const result = await updatePluginNow(plugin, latest);
+      if (result.ok) {
+        currentPluginVersion = latest.version;
+        new Notice(tRaw("settings.update.updateSuccess", { version: latest.version }));
+        if (result.error === "reload-required") {
+          new Notice(tRaw("settings.update.reloadRequired"));
+        }
+        pluginUpdateInfo.set({ version: null });
+      } else {
+        new Notice(`${tRaw("settings.update.updateFailed")}: ${result.error || ""}`);
+      }
+    } catch (e) {
+      new Notice(`${tRaw("settings.update.updateFailed")}: ${errorMessage(e)}`);
+    } finally {
+      updatingPlugin = false;
+    }
   }
 </script>
 
@@ -523,9 +586,24 @@
   {#if $pluginUpdateInfo.version}
     <div class="task-update-banner">
       <span class="task-update-text">{$t("settings.update.availableTitle", { version: $pluginUpdateInfo.version, current: currentPluginVersion })}</span>
-      <button class="task-update-btn" on:click={openLatestRelease}>
-        {`${$t("settings.update.openRelease")} · ${$pluginUpdateInfo.version}`}
-      </button>
+      <div class="task-update-actions">
+        <button
+          type="button"
+          class="task-update-btn"
+          disabled={updatingPlugin}
+          on:click={runPluginUpdate}
+        >
+          {updatingPlugin ? $t("settings.update.updating") : $t("settings.update.updateNow")}
+        </button>
+        <button
+          type="button"
+          class="task-update-btn task-update-btn-secondary"
+          disabled={updatingPlugin}
+          on:click={openLatestRelease}
+        >
+          {$t("settings.update.openRelease")}
+        </button>
+      </div>
     </div>
   {/if}
 

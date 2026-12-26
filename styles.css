@@ -19492,6 +19492,7 @@ input.ai-task-time-input.ai-task-est-input {
 }
 .worklife-update-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: center;
 }
@@ -20043,7 +20044,8 @@ input.ai-task-time-input.ai-task-est-input {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   margin: 8px 10px 0;
   padding: 10px 12px;
   border-radius: 10px;
@@ -20051,20 +20053,44 @@ input.ai-task-time-input.ai-task-est-input {
   background: color-mix(in srgb, var(--mcp-accent, #7c5cfc) 12%, transparent);
 }
 .task-update-text {
+  flex: 1 1 180px;
   font-size: 12px;
   line-height: 1.35;
   min-width: 0;
 }
+.task-update-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
 .task-update-btn {
   flex-shrink: 0;
   border-radius: 8px;
-  padding: 7px 12px;
+  padding: 6px 11px;
   font-weight: 600;
   font-size: 12px;
+  line-height: 1.25;
   background: var(--mcp-accent, #7c5cfc);
   color: #fff;
-  border: none;
+  border: 1px solid transparent;
   white-space: nowrap;
+  cursor: pointer;
+  transition: opacity 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+.task-update-btn:hover:not(:disabled) {
+  opacity: 0.92;
+}
+.task-update-btn-secondary {
+  background: transparent;
+  color: var(--text-normal);
+  border: 1px solid color-mix(in srgb, var(--mcp-accent, #7c5cfc) 45%, transparent);
+}
+.task-update-btn-secondary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mcp-accent, #7c5cfc) 14%, transparent);
+  border-color: color-mix(in srgb, var(--mcp-accent, #7c5cfc) 65%, transparent);
+  opacity: 1;
 }
 .task-update-btn:disabled {
   opacity: 0.55;

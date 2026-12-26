@@ -25,6 +25,18 @@ export class TFolder {
   }
 }
 
+export class Vault {
+  static recurseChildren(root: TFolder, cb: (file: TFile) => unknown): void {
+    for (const child of root.children) {
+      if (child instanceof TFile) {
+        cb(child);
+      } else if (child instanceof TFolder) {
+        Vault.recurseChildren(child, cb);
+      }
+    }
+  }
+}
+
 export class TAbstractFile {
   path = "";
   name = "";
