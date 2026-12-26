@@ -1,6 +1,6 @@
 {
   "name": "worklife-calendar",
-  "version": "3.0.1",
+  "version": "3.1.1",
   "description": "Calendar, task tracker, time tracker, habit tracker, and financial planner width AI for Obsidian",
   "author": "AtinsS",
   "main": "main.js",
