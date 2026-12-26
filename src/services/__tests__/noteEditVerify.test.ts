@@ -1,4 +1,6 @@
 import {
+  collapseUnchangedDiffLines,
+  computeLineDiff,
   computeLineDiffStats,
   formatDiffBadge,
   verifyMarkdownNoteIntegrity,
@@ -85,5 +87,41 @@ describe("verifyMarkdownNoteIntegrity", () => {
     expect(check.ok).toBe(false);
     expect(check.warnings).toHaveLength(1);
     expect(check.warnings[0]).toMatch(/Broken markdown link/i);
+  });
+});
+
+describe("computeLineDiff & collapseUnchangedDiffLines", () => {
+  it("renders all lines as additions for a brand-new note and strips trailing blank line", () => {
+    const lines = computeLineDiff("", "# Title\nFirst\nSecond\n");
+    expect(lines).toEqual([
+      { kind: "add", newLine: 1, text: "# Title" },
+      { kind: "add", newLine: 2, text: "First" },
+      { kind: "add", newLine: 3, text: "Second" },
+    ]);
+  });
+
+  it("produces exact context, remove, and add rows with line numbers", () => {
+    const before = "# Title\nkeep\nold line\ntail\n";
+    const after = "# Title\nkeep\nnew line\nadded\ntail\n";
+    const lines = computeLineDiff(before, after, { contextLines: 2 });
+    expect(lines).toEqual([
+      { kind: "context", oldLine: 1, newLine: 1, text: "# Title" },
+      { kind: "context", oldLine: 2, newLine: 2, text: "keep" },
+      { kind: "remove", oldLine: 3, text: "old line" },
+      { kind: "add", newLine: 3, text: "new line" },
+      { kind: "add", newLine: 4, text: "added" },
+      { kind: "context", oldLine: 4, newLine: 5, text: "tail" },
+    ]);
+  });
+
+  it("collapses distant unchanged regions into hunk separators", () => {
+    const before = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n");
+    const after = Array.from({ length: 20 }, (_, i) => (i === 10 ? "CHANGED 11" : `line ${i + 1}`)).join("\n");
+    const lines = computeLineDiff(before, after, { contextLines: 2 });
+    expect(lines[0]).toEqual({ kind: "hunk", skipped: 8, text: "" });
+    expect(lines[lines.length - 1]).toEqual({ kind: "hunk", skipped: 7, text: "" });
+    expect(lines.some((l) => l.kind === "remove" && l.text === "line 11" && l.oldLine === 11)).toBe(true);
+    expect(lines.some((l) => l.kind === "add" && l.text === "CHANGED 11" && l.newLine === 11)).toBe(true);
+    expect(collapseUnchangedDiffLines([{ kind: "context", oldLine: 1, newLine: 1, text: "same" }])).toEqual([]);
   });
 });

@@ -4,6 +4,19 @@
  * malformed markdown tables, and unbalanced code fences immediately after edits.
  */
 
+export type DiffLineKind = "context" | "add" | "remove" | "hunk";
+
+export interface DiffLine {
+  kind: DiffLineKind;
+  /** 1-based line number in the previous content (undefined for `add` and `hunk`). */
+  oldLine?: number;
+  /** 1-based line number in the next content (undefined for `remove` and `hunk`). */
+  newLine?: number;
+  /** For `hunk`, number of collapsed unchanged lines. */
+  skipped?: number;
+  text: string;
+}
+
 export interface LineDiffStats {
   added: number;
   removed: number;
@@ -13,6 +26,11 @@ export interface LineDiffStats {
 export interface NoteIntegrityResult {
   ok: boolean;
   warnings: string[];
+}
+
+function splitLinesForDiff(text: string): string[] {
+  if (!text) return [];
+  return text.replace(/\r?\n$/, "").split(/\r?\n/);
 }
 
 /** Count added and removed lines between two text snapshots. */
@@ -82,6 +100,142 @@ export function computeLineDiffStats(before: string, after: string): LineDiffSta
     removed: sliceA.length - common,
     changed: true,
   };
+}
+
+/**
+ * Compute structured line-by-line diff entries between two note snapshots.
+ * When `contextLines` >= 0, distant unchanged lines are collapsed into `hunk` separators.
+ */
+export function computeLineDiff(
+  before: string,
+  after: string,
+  opts?: { contextLines?: number },
+): DiffLine[] {
+  const a = splitLinesForDiff(before);
+  const b = splitLinesForDiff(after);
+  if (a.length === 0 && b.length === 0) return [];
+
+  const raw: DiffLine[] = [];
+
+  // 1. Common prefix
+  let start = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (start < minLen && a[start] === b[start]) start++;
+  for (let i = 0; i < start; i++) {
+    raw.push({ kind: "context", oldLine: i + 1, newLine: i + 1, text: a[i] });
+  }
+
+  // 2. Common suffix
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) {
+    endA--;
+    endB--;
+  }
+
+  const sliceA = a.slice(start, endA + 1);
+  const sliceB = b.slice(start, endB + 1);
+
+  if (sliceA.length === 0 && sliceB.length > 0) {
+    for (let j = 0; j < sliceB.length; j++) {
+      raw.push({ kind: "add", newLine: start + j + 1, text: sliceB[j] });
+    }
+  } else if (sliceB.length === 0 && sliceA.length > 0) {
+    for (let i = 0; i < sliceA.length; i++) {
+      raw.push({ kind: "remove", oldLine: start + i + 1, text: sliceA[i] });
+    }
+  } else if (sliceA.length > 0 && sliceB.length > 0) {
+    const m = sliceA.length;
+    const n = sliceB.length;
+    if (m * n <= 400_000) {
+      const dp = new Int32Array((m + 1) * (n + 1));
+      const stride = n + 1;
+      for (let i = m - 1; i >= 0; i--) {
+        for (let j = n - 1; j >= 0; j--) {
+          if (sliceA[i] === sliceB[j]) {
+            dp[i * stride + j] = dp[(i + 1) * stride + j + 1] + 1;
+          } else {
+            const down = dp[(i + 1) * stride + j];
+            const right = dp[i * stride + j + 1];
+            dp[i * stride + j] = down >= right ? down : right;
+          }
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < m && j < n) {
+        if (sliceA[i] === sliceB[j]) {
+          raw.push({ kind: "context", oldLine: start + i + 1, newLine: start + j + 1, text: sliceA[i] });
+          i++;
+          j++;
+        } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+          raw.push({ kind: "remove", oldLine: start + i + 1, text: sliceA[i] });
+          i++;
+        } else {
+          raw.push({ kind: "add", newLine: start + j + 1, text: sliceB[j] });
+          j++;
+        }
+      }
+      while (i < m) {
+        raw.push({ kind: "remove", oldLine: start + i + 1, text: sliceA[i] });
+        i++;
+      }
+      while (j < n) {
+        raw.push({ kind: "add", newLine: start + j + 1, text: sliceB[j] });
+        j++;
+      }
+    } else {
+      for (let i = 0; i < m; i++) {
+        raw.push({ kind: "remove", oldLine: start + i + 1, text: sliceA[i] });
+      }
+      for (let j = 0; j < n; j++) {
+        raw.push({ kind: "add", newLine: start + j + 1, text: sliceB[j] });
+      }
+    }
+  }
+
+  // 3. Common suffix lines
+  for (let k = endA + 1, j = endB + 1; k < a.length && j < b.length; k++, j++) {
+    raw.push({ kind: "context", oldLine: k + 1, newLine: j + 1, text: a[k] });
+  }
+
+  const contextLines = opts?.contextLines ?? 3;
+  if (contextLines < 0) return raw;
+  return collapseUnchangedDiffLines(raw, contextLines);
+}
+
+/** Keep changed lines plus up to `contextLines` surrounding unchanged lines; collapse distant unchanged spans. */
+export function collapseUnchangedDiffLines(lines: ReadonlyArray<DiffLine>, contextLines = 3): DiffLine[] {
+  const changedIndices: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].kind === "add" || lines[i].kind === "remove") changedIndices.push(i);
+  }
+  if (changedIndices.length === 0) return [];
+
+  const keep = new Uint8Array(lines.length);
+  for (const idx of changedIndices) {
+    const lo = Math.max(0, idx - contextLines);
+    const hi = Math.min(lines.length - 1, idx + contextLines);
+    for (let k = lo; k <= hi; k++) keep[k] = 1;
+  }
+
+  const out: DiffLine[] = [];
+  let skipped = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (keep[i]) {
+      if (skipped > 0) {
+        out.push({ kind: "hunk", skipped, text: "" });
+        skipped = 0;
+      }
+      out.push(lines[i]);
+    } else {
+      skipped += 1;
+    }
+  }
+  if (skipped > 0) {
+    out.push({ kind: "hunk", skipped, text: "" });
+  }
+  return out;
 }
 
 /** Compact diff badge like `+4 −2` (empty string if unchanged). */

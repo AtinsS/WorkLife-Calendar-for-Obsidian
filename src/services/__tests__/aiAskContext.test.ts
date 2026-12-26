@@ -3,8 +3,11 @@ import {
   mergeContextFiles,
   MAX_FILES,
   buildChatHistoryMessages,
+  buildChatHistoryMessagesWithMeta,
+  compactToolCallArgs,
   formatToolNamesSummary,
   formatAttachedNoteContext,
+  shouldUseAttachedNoteContext,
 } from "../AiAskChat";
 
 function f(path: string): TFile {
@@ -196,5 +199,149 @@ describe("formatAttachedNoteContext", () => {
     });
     expect(updated.skippedUnchanged).toBe(false);
     expect(updated.text).toContain("New");
+  });
+});
+
+describe("buildChatHistoryMessages — sliding window, anchor & leak fixes", () => {
+  it("caps total history chars in long chats, preserves first user anchor, and maintains role alternation", () => {
+    const longAnswer = `Начало отчёта.\n${"строка таблицы и данные ".repeat(180)}\nКонец вывода.`;
+    const msgs = [
+      { role: "user" as const, text: "ИСХОДНОЕ ТЗ: составить план ремонта кухни до пятницы." },
+      { role: "assistant" as const, text: longAnswer, reasoning_content: "thought turn 1" },
+      ...Array.from({ length: 12 }, (_, idx) => [
+        { role: "user" as const, text: `Вопрос ${idx + 2}: уточни пункт ${idx + 2}` },
+        { role: "assistant" as const, text: longAnswer, reasoning_content: `thought turn ${idx + 2}` },
+      ]).flat(),
+      { role: "user" as const, text: "Последний свежий вопрос" },
+      { role: "assistant" as const, text: "Последний свежий ответ" },
+    ];
+
+    const { messages, retention } = buildChatHistoryMessagesWithMeta(msgs, {
+      replayToolHistory: false,
+      maxTotalHistoryChars: 4000,
+      keepRecentFullTurns: 2,
+      maxOldAssistantChars: 500,
+    });
+
+    expect(retention.totalChars).toBeLessThanOrEqual(4500);
+    expect(messages[0].role).toBe("user");
+    expect(messages[0].content).toContain("ИСХОДНОЕ ТЗ");
+    // Strict alternation: no consecutive user messages and never starts with assistant.
+    for (let i = 1; i < messages.length; i++) {
+      if (messages[i].role === "user") {
+        expect(messages[i - 1].role).not.toBe("user");
+      }
+    }
+    expect(messages[messages.length - 1].content).toContain("Последний свежий ответ");
+    // No stale reasoning_content replayed on non-tool historical turns.
+    expect(messages.every((m) => m.reasoning_content === undefined)).toBe(true);
+  });
+
+  it("omits reasoning_content from older tool turns, caps huge tool args, and supports disabling recent reasoning", () => {
+    const hugeContent = "A".repeat(4000);
+    const msgs = [
+      { role: "user" as const, text: "первый запрос" },
+      {
+        role: "assistant" as const,
+        text: "первый ответ",
+        reasoning_content: "old reasoning 1",
+        toolTrace: [
+          { id: "c1", name: "edit_note", args: { path: "A.md", content: hugeContent }, output: "ok 1" },
+        ],
+      },
+      { role: "user" as const, text: "второй запрос" },
+      {
+        role: "assistant" as const,
+        text: "второй ответ",
+        reasoning_content: "recent reasoning 2",
+        toolTrace: [
+          { id: "c2", name: "edit_note", args: { path: "B.md", content: hugeContent }, output: "ok 2" },
+        ],
+      },
+    ];
+
+    const withReasoning = buildChatHistoryMessages(msgs, {
+      replayToolHistory: true,
+      keepRecentReasoning: true,
+      maxToolArgChars: 300,
+    });
+    const assistantWithToolCalls = withReasoning.filter((m) => m.role === "assistant" && m.tool_calls?.length);
+    expect(assistantWithToolCalls).toHaveLength(2);
+    // Older tool turn (first) must NOT carry reasoning_content; latest (second) keeps it.
+    expect(assistantWithToolCalls[0].reasoning_content).toBeUndefined();
+    expect(assistantWithToolCalls[1].reasoning_content).toBe("recent reasoning 2");
+    // Giant edit_note content args must be compacted.
+    const firstCallArgs = (assistantWithToolCalls[0].tool_calls?.[0]?.args ?? {}) as { content: string };
+    expect(firstCallArgs.content.length).toBeLessThan(400);
+
+    const withoutReasoning = buildChatHistoryMessages(msgs, {
+      replayToolHistory: true,
+      keepRecentReasoning: false,
+    });
+    expect(withoutReasoning.every((m) => m.reasoning_content === undefined)).toBe(true);
+    const compactedArgs = compactToolCallArgs({ path: "X.md", content: hugeContent }, 300) as { content: string };
+    expect(compactedArgs.content.length).toBeLessThan(400);
+  });
+
+  it("reports dropped or compacted user turns in retention metadata for injectedNoteStamps invalidation", () => {
+    const big = "X".repeat(3000);
+    const msgs = [
+      { role: "user" as const, text: `BIG NOTE CONTEXT\n${big}` },
+      { role: "assistant" as const, text: big },
+      { role: "user" as const, text: "u2" },
+      { role: "assistant" as const, text: big },
+      { role: "user" as const, text: "u3" },
+      { role: "assistant" as const, text: big },
+      { role: "user" as const, text: "u4" },
+      { role: "assistant" as const, text: big },
+    ];
+    const { retention } = buildChatHistoryMessagesWithMeta(msgs, {
+      replayToolHistory: false,
+      maxTotalHistoryChars: 1200,
+    });
+    // Either turn 0 was dropped or its user text was compacted — in both cases stamp must be invalidated.
+    const turn0Intact = retention.keptIndices.has(0) && !retention.compactedUserIndices.has(0);
+    expect(turn0Intact).toBe(false);
+  });
+});
+
+describe("shouldUseAttachedNoteContext", () => {
+  it("skips auto-followed open note on task commands, math, and general questions, but includes on explicit references", () => {
+    expect(
+      shouldUseAttachedNoteContext("добавь задачу на завтра", {
+        explicitNoteContext: false,
+        hasAttachedNotes: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldUseAttachedNoteContext("сколько будет 2+2", {
+        explicitNoteContext: false,
+        hasAttachedNotes: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldUseAttachedNoteContext("как написать регулярку", {
+        explicitNoteContext: false,
+        hasAttachedNotes: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldUseAttachedNoteContext("переделай второй абзац", {
+        explicitNoteContext: false,
+        hasAttachedNotes: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldUseAttachedNoteContext("о чём тут?", {
+        explicitNoteContext: false,
+        hasAttachedNotes: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldUseAttachedNoteContext("кратко перескажи основные мысли", {
+        explicitNoteContext: true,
+        hasAttachedNotes: true,
+      }),
+    ).toBe(true);
   });
 });

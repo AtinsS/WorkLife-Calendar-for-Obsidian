@@ -1061,11 +1061,22 @@ export const ENABLE_TOOLS_DEFINITION: AiToolDefinition = {
 
 const GROUP_IDS = new Set<ChatToolGroupId>(["tasks", "planning", "notes", "vault", "web", "analysis"]);
 
+/** Compact subset of note tools offered when a note is attached/open without full note-editing intent. */
+const COMPACT_OPEN_NOTE_TOOLS = ["read_note", "append_note", "replace_in_note", "edit_note"] as const;
+/** Compact subset of read tools offered when vault excerpts were auto-retrieved into the prompt. */
+const COMPACT_VAULT_READ_TOOLS = ["search_notes", "read_note"] as const;
+
+const EXPLICIT_FULL_NOTE_ACTION_RE =
+  /созда[йть]+.*заметк|удали.*заметк|переименуй|перемести.*заметк|frontmatter|сводк|саммари|summariz|edit_note|replace_in_note|append_note|create_note|delete_note|rename_move_note|set_frontmatter/i;
+
+const KANBAN_INTENT_RE = /канбан|kanban/i;
+const CHECKLIST_INTENT_RE = /чеклист|checklist/i;
+
 const TOOL_GROUP_PATTERNS: Record<ChatToolGroupId, RegExp> = {
   tasks:
-    /задач|таск|task|todo|туду|выполни|заверш|удали\s+задач|канбан|kanban|чеклист|checklist|подзадач|subtask/i,
+    /задач|таск|task|todo|туду|выполни|заверш|удали\s+задач|подзадач|subtask/i,
   planning:
-    /календар|calendar|событ|event|встреч|meeting|распис|планир|planned|plan\b|день|недел|месяц|сегодня|завтра|today|tomorrow|busy|занят|свободн|free|проект|project|таймер|timer|потратил|log_time|тренировк|workout|план\s+на|day\s+load/i,
+    /календар|calendar|событ|event|встреч|meeting|распис|планир|planned|plan\b|busy|занят|свободн|проект|project|таймер|timer|потратил|log_time|тренировк|workout|план\s+на|day\s+load/i,
   notes:
     /заметк|note\b|notes\b|файл|\.md\b|викиссылк|wikilink|\[\[|прицепи|подцепи|гиперссыл|ссылк|link\b|links\b|перепиш|отредакт|edit_note|replace_in_note|допиши|вставь.*заметк|создай.*заметк|сводк|саммари|summariz/i,
   vault:
@@ -1073,38 +1084,177 @@ const TOOL_GROUP_PATTERNS: Record<ChatToolGroupId, RegExp> = {
   web:
     /вики|wiki|https?:\/\/|интернет|internet|веб|web\b|сайт|site\b|погугл|загугл|новост|news\b|цен[аыу]|price|курс\s|верси[яию]|version\b|документац|docs\b|стать[яию]|article|источник|source|крафт|рецепт|гайд|guide|terrar|террар|ваканси|vacanc|работ[аыу]\s+(?:в|на)\s|перейди\s+по\s+ссылк|зайди\s+на\s|открой\s+сайт|пройди\s+по\s+ссылк|follow\s+link|crawl|browse|портал/i,
   analysis:
-    /анализ|аналити|проанализир|разбер[иь]|разбор|сравни|сравнен|сопостав|метрик|статист|рейтинг|ранжир|отч[её]т|таблиц|требован|навык|стек|зарплат|вилк|инсайт|вывод|корреляц|распределен|analyze|analyt|compare|comparison|statistics|stats|ranking|report|distribution/i,
+    /анализ|аналити|проанализир|разбер[иь]|разбор|сравни|сравнен|сопостав|метрик|статист|рейтинг|ранжир|отч[её]т|таблиц|требован|навык|стек|зарплат|вилк|инсайт|вывод(?:ы|а)?\s+(?:анализ|по\s+данн|из\s+таблиц|по\s+выборк)|корреляц|распределен|analyze|analyt|compare|comparison|statistics|stats|ranking|report|distribution/i,
 };
 
-const FOLLOWUP_RE =
-  /^(работай|продолжай|собирай|делай|давай|готовь|прицепи|подцепи|допиши|исправь|закончи|перейди|открой|читай|изучи|проанализируй|сравни|да|ок|окей|бро|поехали|го)\b/i;
+const DATE_OVERVIEW_RE =
+  /что\s+(?:у\s+меня\s+|там\s+|есть\s+)?(?:на\s+)?(?:сегодня|завтра|послезавтра|недел[юе]|выходн|день)|как(?:ой|ие)\s+(?:у\s+меня\s+)?планы\s+на\s+(?:сегодня|завтра|недел)|what(?:'s|\s+is)\s+(?:on\s+(?:my\s+)?(?:calendar|schedule|today|tomorrow)|planned\s+for\s+(?:today|tomorrow))/i;
 
-function detectGroupsInText(text: string, opts: { hasAttachedNotes?: boolean; vaultRetrieved?: boolean; webSearchOn?: boolean; analystMode?: boolean }): Set<ChatToolGroupId> {
-  const groups = new Set<ChatToolGroupId>();
+const OPEN_NOTE_REFERENCE_RE =
+  /эт(?:от|у|ой)\s+(?:заметк|файл|текст|документ)|текущ\w+\s+(?:заметк|файл|текст)|открыт\w+\s+(?:заметк|файл)|в\s+(?:этом|этой)\s+(?:файл|заметк|текст)|из\s+(?:этого|этой)\s+(?:файл|заметк)|выдел(?:енн\w+|ени\w+)|сюда(?=$|[\s,!?.…:;])|в\s+конце|в\s+начале|втор(?:ой|ую)\s+абзац|перв(?:ый|ую)\s+абзац|этот\s+абзац|переделай\s+(?:текст|абзац|раздел)|сократи\s+(?:текст|абзац)|кратко\s+перескажи|перескажи\s+(?:эт|заметк|файл|текст)|о\s+ч[её]м\s+(?:эт|заметк|файл|тут)|допиши\s+(?:сюда|в\s+конец|вывод)|дополни\s+(?:текст|заметку|файл)/i;
+
+const CONTEXTUAL_NOTE_HINT_RE =
+  /эт(?:от|ой|у)\s+(?:заметк|файл|текст|документ)|в\s+(?:этом|этой)\s+(?:файл|заметк|текст)|из\s+(?:этой|этого)\s+(?:заметк|файл)|тут(?=$|[\s,!?.…:;])|сюда(?=$|[\s,!?.…:;])|здесь(?=$|[\s,!?.…:;])|прицепи|ссылк|выдел|на\s+основе\s+(?:этого|заметк)|пункт[аеуов]*(?=$|[\s,!?.…:;])|абзац/i;
+
+const SELF_CONTAINED_TASK_CMD_RE =
+  /^(?:пожалуйста[\s,]+)?(?:добавь|создай|поставь|запиши|запланируй|перенеси|сдвинь|выполни|заверши|закрой|отметь|удали|убери|покажи|выведи|перечисли)(?=$|[\s,!?.…:;])|^(?:что\s+у\s+меня\s+в\s+задачах|список\s+задач|мои\s+задачи)(?=$|[\s,!?.…:;])/i;
+
+const CREATOR_IDENTITY_RE =
+  /кто\s+ты|ты\s+кто|кто\s+тебя\s+(?:создал|сделал)|кто\s+твой\s+(?:создатель|автор)|кто\s+(?:автор|создатель)\s+(?:тебя|плагин|этого)|кто\s+сделал\s+(?:тебя|плагин)|какая\s+у\s+тебя\s+(?:модель|нейросеть)|на\s+ч[её]м\s+ты\s+работаешь|что\s+ты\s+умеешь|что\s+умеешь|что\s+можешь|на\s+что\s+способен|what\s+(?:model|llm)\s+are\s+you|who\s+(?:are\s+you|created\s+you|made\s+(?:you|this\s+plugin))/i;
+
+const SIMPLE_MATH_OR_GENERAL_RE =
+  /^(?:сколько\s+будет\s+[\d\s+\-*/×÷().=?:]+|посчитай\s+[\d\s+\-*/×÷().=?:]+|how\s+much\s+is\s+[\d\s+\-*/×÷().=?:]+|[\d\s+\-*/×÷().=?:]+)[\s!?.…]*$/i;
+
+const FOLLOWUP_RE =
+  /^(?:работай|продолжай|собирай|делай|давай|готовь|прицепи|подцепи|допиши|исправь|закончи|перейди|открой|читай|изучи|проанализируй|сравни|да|ок|окей|бро|поехали|го)(?=$|[\s,!?.…:;])/i;
+
+const SHORT_FOLLOWUP_HINT_RE =
+  /^(?:а\s+(?:теперь|ещ[её]|почему|как|что\s+насч[её]т)|подробнее|детальнее|почему|как\s+именно|что\s+ещ[её]|покажи\s+ещ[её]|примени|подтверждаю|далее)(?=$|[\s,!?.…:;])/i;
+
+export function isCreatorIdentityQuery(text: string): boolean {
   const t = (text || "").trim();
+  if (!t || t.length > 140) return false;
+  return CREATOR_IDENTITY_RE.test(t);
+}
+
+/** True when the message is a pure arithmetic / simple math question needing zero tools. */
+export function isSimpleMathQuery(text: string): boolean {
+  const t = (text || "").trim();
+  if (!t || t.length > 80) return false;
+  if (
+    TOOL_GROUP_PATTERNS.tasks.test(t) ||
+    TOOL_GROUP_PATTERNS.planning.test(t) ||
+    TOOL_GROUP_PATTERNS.notes.test(t) ||
+    TOOL_GROUP_PATTERNS.vault.test(t) ||
+    TOOL_GROUP_PATTERNS.web.test(t)
+  ) {
+    return false;
+  }
+  return SIMPLE_MATH_OR_GENERAL_RE.test(t);
+}
+
+/** True when the message is pure small talk, greeting, identity question, or simple math (no tools needed). */
+export function isCasualOrSimpleQuery(text: string): boolean {
+  return isCasualChatMessage(text) || isSimpleMathQuery(text);
+}
+
+/** True when the user explicitly asks about the creator, assistant identity, or underlying model. */
+export function referencesOpenNote(text: string): boolean {
+  const t = (text || "").trim();
+  if (!t) return false;
+  return OPEN_NOTE_REFERENCE_RE.test(t);
+}
+
+/** True when the message is a standalone task or calendar command that does not rely on note/file context. */
+export function isSelfContainedTaskOrCalendarCommand(text: string): boolean {
+  const t = (text || "").trim();
+  if (!t || t.length > 180) return false;
+  if (CONTEXTUAL_NOTE_HINT_RE.test(t) || TOOL_GROUP_PATTERNS.vault.test(t) || TOOL_GROUP_PATTERNS.web.test(t)) {
+    return false;
+  }
+  const isTask = TOOL_GROUP_PATTERNS.tasks.test(t);
+  const isPlanning = TOOL_GROUP_PATTERNS.planning.test(t);
+  if (!isTask && !isPlanning) return false;
+  if (isTask && !TOOL_GROUP_PATTERNS.notes.test(t)) return true;
+  if ((isTask || isPlanning) && SELF_CONTAINED_TASK_CMD_RE.test(t)) return true;
+  if (isPlanning && !TOOL_GROUP_PATTERNS.notes.test(t) && !TOOL_GROUP_PATTERNS.analysis.test(t)) return true;
+  return false;
+}
+
+function shouldIncludePlanTool(
+  text: string,
+  groups: Set<ChatToolGroupId>,
+  opts: { analystMode?: boolean; needPlanTool?: boolean },
+): boolean {
+  if (opts.needPlanTool === false) return false;
+  if (opts.analystMode || opts.needPlanTool === true) return true;
+  const t = (text || "").trim();
+  if (!t) return false;
+  if (
+    /план|по\s+шагам|пошагов|гайд|исследован|собери|проанализ|сравни|анализ|отч[её]т|таблиц|вики|wiki|ссылк|прицепи|обработ|разбер|сводк|перепиш|отредакт|нескольк|все\s+задач|поэтапно/i.test(
+      t,
+    )
+  ) {
+    return true;
+  }
+  if (groups.size >= 2) return true;
+  if (t.length >= 120 || t.split(/\n+/).filter(Boolean).length >= 3) return true;
+  if (/(?:^|[\s,(])(?:затем|потом|после\s+этого|далее|после\s+чего)(?=$|[\s,!?.…:;])/i.test(t)) return true;
+  return false;
+}
+
+interface DetectedGroups {
+  groups: Set<ChatToolGroupId>;
+  wantCompactOpenNoteTools: boolean;
+  wantCompactVaultReadTools: boolean;
+  extraToolNames: Set<string>;
+}
+
+function detectGroupsInText(
+  text: string,
+  opts: {
+    hasAttachedNotes?: boolean;
+    explicitNoteContext?: boolean;
+    autoFollowedNote?: boolean;
+    vaultRetrieved?: boolean;
+    webSearchOn?: boolean;
+    analystMode?: boolean;
+  },
+): DetectedGroups {
+  const groups = new Set<ChatToolGroupId>();
+  const extraToolNames = new Set<string>();
+  let wantCompactOpenNoteTools = false;
+  let wantCompactVaultReadTools = false;
+
+  const t = (text || "").trim();
+  const explicitNoteContext =
+    opts.explicitNoteContext ?? (Boolean(opts.hasAttachedNotes) && !opts.autoFollowedNote);
+  const autoFollowedOnly =
+    Boolean(opts.hasAttachedNotes) && Boolean(opts.autoFollowedNote) && !explicitNoteContext;
+
   if (t) {
     if (TOOL_GROUP_PATTERNS.tasks.test(t)) groups.add("tasks");
     if (TOOL_GROUP_PATTERNS.planning.test(t)) groups.add("planning");
-    if (TOOL_GROUP_PATTERNS.notes.test(t)) groups.add("notes");
+    if (TOOL_GROUP_PATTERNS.notes.test(t)) {
+      // When a note is merely auto-open in the background and user gives a quick edit/reference prompt,
+      // keep note tools compact unless they explicitly requested full note management.
+      if (autoFollowedOnly && !EXPLICIT_FULL_NOTE_ACTION_RE.test(t) && !TOOL_GROUP_PATTERNS.vault.test(t)) {
+        wantCompactOpenNoteTools = true;
+      } else {
+        groups.add("notes");
+      }
+    }
     if (TOOL_GROUP_PATTERNS.vault.test(t)) groups.add("vault");
     if (TOOL_GROUP_PATTERNS.web.test(t)) groups.add("web");
     if (TOOL_GROUP_PATTERNS.analysis.test(t)) groups.add("analysis");
+    if (KANBAN_INTENT_RE.test(t)) extraToolNames.add("search_kanban");
+    if (CHECKLIST_INTENT_RE.test(t)) extraToolNames.add("manage_checklist");
+    if (DATE_OVERVIEW_RE.test(t) && !TOOL_GROUP_PATTERNS.tasks.test(t)) {
+      groups.add("tasks");
+      groups.add("planning");
+    }
   }
-  // Tasks and planning almost always work together (list_tasks, get_day_load, manage_events).
-  if (groups.has("tasks") || groups.has("planning")) {
-    groups.add("tasks");
-    groups.add("planning");
+
+  // Note context handling: never drag the whole 9-tool `vault` group just because a note is open/attached.
+  const standaloneTaskOrCal = isSelfContainedTaskOrCalendarCommand(t);
+  if (opts.vaultRetrieved && !standaloneTaskOrCal && !isSimpleMathQuery(t)) {
+    wantCompactVaultReadTools = true;
   }
-  if (opts.hasAttachedNotes || opts.vaultRetrieved) {
-    groups.add("notes");
-    groups.add("vault");
+  if (explicitNoteContext && !standaloneTaskOrCal && !isSimpleMathQuery(t)) {
+    if (!groups.has("notes")) {
+      wantCompactOpenNoteTools = true;
+    }
+  } else if (autoFollowedOnly && !standaloneTaskOrCal && !isSimpleMathQuery(t)) {
+    if (referencesOpenNote(t) && !groups.has("notes")) {
+      wantCompactOpenNoteTools = true;
+    }
   }
+
   if (opts.analystMode) {
     groups.add("analysis");
     if (opts.webSearchOn || groups.has("web")) groups.add("web");
-    if (opts.hasAttachedNotes || opts.vaultRetrieved) {
-      groups.add("notes");
-      groups.add("vault");
+    if (explicitNoteContext && !standaloneTaskOrCal) {
+      wantCompactOpenNoteTools = true;
     }
   }
   if (
@@ -1115,7 +1265,7 @@ function detectGroupsInText(text: string, opts: { hasAttachedNotes?: boolean; va
   ) {
     groups.add("web");
   }
-  return groups;
+  return { groups, wantCompactOpenNoteTools, wantCompactVaultReadTools, extraToolNames };
 }
 
 const GREETING_WORD_RE =
@@ -1143,20 +1293,26 @@ export interface SelectToolsForTurnOptions {
   /** Earlier user messages in this chat — used to inherit intent on short follow-ups. */
   priorUserTexts?: string[];
   hasAttachedNotes?: boolean;
+  /** True when the attached note(s) were explicitly pinned/@-mentioned/selected rather than auto-followed. */
+  explicitNoteContext?: boolean;
+  /** True when the only attached note is merely open in an Obsidian tab in the background. */
+  autoFollowedNote?: boolean;
   webSearchOn?: boolean;
   vaultRetrieved?: boolean;
   disabledTools?: string[] | null;
   /** When true (🔬 Анализ toggle), always include analysis tools alongside web/note tools. */
   analystMode?: boolean;
+  /** Explicitly force or suppress `update_plan` on narrowed turns. */
+  needPlanTool?: boolean;
   /** Skip narrowing and return the full enabled catalog. */
   forceAll?: boolean;
 }
 
 /**
  * Choose a focused subset of tools for the current turn instead of sending all
- * ~41 JSON schemas on every round. Sends ZERO tools on greetings/small talk,
- * includes `enable_tools` as an escape hatch whenever narrowed to a subset, and
- * falls back to the full compact catalog for open-ended prompts.
+ * ~41 JSON schemas on every round. Sends ZERO tools on greetings/small talk/math,
+ * includes `enable_tools` as an escape hatch whenever narrowed to a subset or on
+ * open-ended general prompts, and sends only `tasks` or `planning` when just one is needed.
  */
 export function selectToolsForTurn(opts: SelectToolsForTurnOptions): {
   tools: AiToolDefinition[];
@@ -1170,41 +1326,78 @@ export function selectToolsForTurn(opts: SelectToolsForTurnOptions): {
   }
 
   const current = (opts.userText || "").trim();
-  // Greetings, thanks, small talk & identity questions need ZERO tool schemas (huge token savings).
-  if (!opts.analystMode && isCasualChatMessage(current)) {
+  // Greetings, thanks, small talk, identity & simple arithmetic need ZERO tool schemas.
+  if (!opts.analystMode && isCasualOrSimpleQuery(current)) {
     return { tools: [], narrowed: true, groups: [] };
   }
 
-  const groups = detectGroupsInText(current, opts);
+  const detected = detectGroupsInText(current, opts);
+  const { groups, extraToolNames } = detected;
+  let { wantCompactOpenNoteTools, wantCompactVaultReadTools } = detected;
 
-  // Inherit domain from recent user turns on short follow-ups ("работай бро", "собирай") or empty match.
-  if ((groups.size === 0 || current.length < 40 || FOLLOWUP_RE.test(current)) && opts.priorUserTexts?.length) {
+  // Inherit domain from recent user turns ONLY on genuine follow-ups ("работай бро", "а почему?", "прицепи")
+  // rather than blindly dragging prior tools into standalone short general/math questions.
+  const isGenuineFollowup =
+    FOLLOWUP_RE.test(current) || SHORT_FOLLOWUP_HINT_RE.test(current);
+  if (isGenuineFollowup && opts.priorUserTexts?.length && !isSimpleMathQuery(current)) {
     const recentPrior = opts.priorUserTexts.slice(-2).join("\n");
     const inherited = detectGroupsInText(recentPrior, {
       hasAttachedNotes: opts.hasAttachedNotes,
-      vaultRetrieved: opts.vaultRetrieved,
+      explicitNoteContext: opts.explicitNoteContext,
+      autoFollowedNote: opts.autoFollowedNote,
+      vaultRetrieved: false,
       webSearchOn: opts.webSearchOn,
       analystMode: opts.analystMode,
     });
-    for (const g of inherited) groups.add(g);
+    for (const g of inherited.groups) groups.add(g);
+    for (const n of inherited.extraToolNames) extraToolNames.add(n);
+    if (inherited.wantCompactOpenNoteTools) wantCompactOpenNoteTools = true;
+    if (inherited.wantCompactVaultReadTools) wantCompactVaultReadTools = true;
   }
 
-  // No domain signal at all (general / open-ended message) → keep full catalog so nothing is missed.
-  if (groups.size === 0) {
-    return { tools: allEnabled, narrowed: false, groups: [...GROUP_IDS] };
+  // General / open-ended message with no domain signal (e.g. «как написать регулярку»):
+  // send ONLY `enable_tools` escape hatch (~450 chars) instead of dumping all 41 schemas (~16.7 KB).
+  if (
+    groups.size === 0 &&
+    !wantCompactOpenNoteTools &&
+    !wantCompactVaultReadTools &&
+    extraToolNames.size === 0
+  ) {
+    return {
+      tools: [ENABLE_TOOLS_DEFINITION],
+      narrowed: true,
+      groups: [],
+    };
   }
 
-  // Expand full group names from CHAT_TOOL_GROUPS. Always keep `update_plan` available unless explicitly disabled.
-  const allowedNames = new Set<string>(["update_plan"]);
+  // Expand selected groups and compact subsets from CHAT_TOOLS.
+  const allowedNames = new Set<string>();
+  if (shouldIncludePlanTool(current, groups, opts)) {
+    allowedNames.add("update_plan");
+  }
   for (const g of CHAT_TOOL_GROUPS) {
     if (GROUP_IDS.has(g.id as ChatToolGroupId) && groups.has(g.id as ChatToolGroupId)) {
       for (const name of g.tools) allowedNames.add(name);
     }
   }
+  if (wantCompactOpenNoteTools && !groups.has("notes")) {
+    for (const name of COMPACT_OPEN_NOTE_TOOLS) allowedNames.add(name);
+  }
+  if (wantCompactVaultReadTools) {
+    for (const name of COMPACT_VAULT_READ_TOOLS) allowedNames.add(name);
+  }
+  for (const name of extraToolNames) allowedNames.add(name);
 
   const picked = allEnabled.filter((t) => allowedNames.has(t.name));
-  if (picked.length === 0 || picked.length >= allEnabled.length) {
+  if (picked.length >= allEnabled.length) {
     return { tools: allEnabled, narrowed: false, groups: [...groups] };
+  }
+  if (picked.length === 0) {
+    return {
+      tools: allEnabled.length > 1 ? [ENABLE_TOOLS_DEFINITION] : allEnabled,
+      narrowed: true,
+      groups: [...groups],
+    };
   }
 
   return {
@@ -2767,15 +2960,18 @@ async function analyzeSourcesTool(
     const added = bodyContent.split("\n").length;
 
     if (execOpts?.dryRunNoteEdits) {
+      const prev = existing ? await app.vault.read(existing) : undefined;
+      const diff = computeLineDiffStats(prev ?? "", bodyContent);
+      const integrity = verifyMarkdownNoteIntegrity(bodyContent, prev);
       pendingEdit = {
         path: targetPath,
         action: existing ? "edited" : "created",
         nextContent: bodyContent,
-        prevContent: undefined,
-        added,
-        removed: 0,
-        warnings: [],
-        preview: `Аналитический отчёт «${noteBase}» (${added} строк)`,
+        prevContent: prev,
+        added: diff.added,
+        removed: diff.removed,
+        warnings: integrity.warnings,
+        preview: buildChangePreview(prev ?? "", bodyContent),
       };
       execOpts.pendingEditsBuffer?.set(targetPath, pendingEdit);
       noteNotice = `\n\n[PLAN — report queued for note "${targetPath}", not saved yet]`;
@@ -3033,13 +3229,26 @@ async function ensureFolder(app: App, folder: string): Promise<void> {
 }
 
 function buildChangePreview(prev: string, next: string): string {
-  const beforeLines = new Set(prev ? prev.split(/\r?\n/) : []);
-  const added = (next ? next.split(/\r?\n/) : [])
-    .filter((l) => l.trim() && !beforeLines.has(l))
-    .slice(0, 4)
+  const beforeLines = prev ? prev.split(/\r?\n/) : [];
+  const beforeSet = new Set(beforeLines);
+  const afterLines = next ? next.split(/\r?\n/) : [];
+  const afterSet = new Set(afterLines);
+  const out: string[] = [];
+  if (prev) {
+    const removed = beforeLines
+      .filter((l) => l.trim() && !afterSet.has(l))
+      .slice(0, 2)
+      .map((l) => `- ${l.trim().slice(0, 100)}`);
+    out.push(...removed);
+  }
+  const maxAdded = prev ? Math.max(2, 4 - out.length) : 4;
+  const added = afterLines
+    .filter((l) => l.trim() && !beforeSet.has(l))
+    .slice(0, maxAdded)
     .map((l) => `+ ${l.trim().slice(0, 100)}`);
-  if (added.length > 0) return added.join("\n");
-  const firstLine = (next || "").split(/\r?\n/).find((l) => l.trim());
+  out.push(...added);
+  if (out.length > 0) return out.join("\n");
+  const firstLine = afterLines.find((l) => l.trim());
   return firstLine ? firstLine.trim().slice(0, 100) : "";
 }
 
@@ -3139,16 +3348,18 @@ async function appendNoteTool(
     const prev = buffered ? buffered.nextContent : targetFile ? await app.vault.read(targetFile) : "";
     const sep = prev && !prev.endsWith("\n") ? "\n" : "";
     const next = `${prev}${sep}${content}\n`;
+    const origForDiff = buffered ? (buffered.prevContent ?? prev) : prev;
     const diff = computeLineDiffStats(prev, next);
-    const integrity = verifyMarkdownNoteIntegrity(next, prev);
+    const totalDiff = computeLineDiffStats(origForDiff, next);
+    const integrity = verifyMarkdownNoteIntegrity(next, origForDiff);
     if (execOpts?.dryRunNoteEdits) {
       const pending: PendingNoteEdit = {
         path: targetPath,
-        action: "appended",
+        action: buffered?.action === "created" ? "created" : "appended",
         nextContent: next,
         prevContent: buffered ? buffered.prevContent : prev,
-        added: diff.added,
-        removed: diff.removed,
+        added: totalDiff.added,
+        removed: totalDiff.removed,
         warnings: integrity.warnings,
         preview: buildChangePreview(prev, next),
       };
@@ -3635,10 +3846,15 @@ async function replaceInNoteTool(
   }
 }
 
-async function setFrontmatterTool(app: App, args: Record<string, unknown>): Promise<ChatToolResult> {
+async function setFrontmatterTool(
+  app: App,
+  args: Record<string, unknown>,
+  execOpts?: ChatToolExecOptions,
+): Promise<ChatToolResult> {
   const query = str(args.path);
+  const buffered = findBufferedPendingEdit(execOpts?.pendingEditsBuffer, query);
   const file = findNote(app, query);
-  if (!file) return { output: `Error: no note matches "${query}"` };
+  if (!file && !buffered) return { output: `Error: no note matches "${query}"` };
   const setRaw = args.set;
   const removeRaw = args.remove;
   const set =
@@ -3649,14 +3865,15 @@ async function setFrontmatterTool(app: App, args: Record<string, unknown>): Prom
     ? removeRaw.map((k) => String(k).trim()).filter(Boolean)
     : [];
   try {
-    const prev = await app.vault.read(file);
+    const prev = buffered ? buffered.nextContent : file ? await app.vault.read(file) : "";
+    const targetPath = file ? file.path : buffered ? buffered.path : query;
     const parsed = parseFrontmatterBlock(prev);
     if (!set && remove.length === 0) {
       const keys = Object.keys(parsed.fm);
-      if (keys.length === 0) return { output: `No frontmatter properties on ${file.path}.` };
+      if (keys.length === 0) return { output: `No frontmatter properties on ${targetPath}.` };
       return {
         output: truncate(
-          [`Frontmatter of ${file.path}:`, ...keys.map((k) => `- ${k}: ${JSON.stringify(parsed.fm[k])}`)].join(
+          [`Frontmatter of ${targetPath}:`, ...keys.map((k) => `- ${k}: ${JSON.stringify(parsed.fm[k])}`)].join(
             "\n",
           ),
         ),
@@ -3672,8 +3889,28 @@ async function setFrontmatterTool(app: App, args: Record<string, unknown>): Prom
     for (const k of remove) delete fm[k];
     const next = joinFrontmatterBody(fm, parsed.body);
     if (next === prev) {
-      return { output: `No frontmatter changes for ${file.path}.` };
+      return { output: `No frontmatter changes for ${targetPath}.` };
     }
+    const origForDiff = buffered ? (buffered.prevContent ?? prev) : prev;
+    const totalDiff = computeLineDiffStats(origForDiff, next);
+    if (execOpts?.dryRunNoteEdits) {
+      const pending: PendingNoteEdit = {
+        path: targetPath,
+        action: buffered?.action === "created" ? "created" : "edited",
+        nextContent: next,
+        prevContent: buffered ? buffered.prevContent : prev,
+        added: totalDiff.added,
+        removed: totalDiff.removed,
+        warnings: verifyMarkdownNoteIntegrity(next, origForDiff).warnings,
+        preview: buildChangePreview(prev, next),
+      };
+      execOpts.pendingEditsBuffer?.set(targetPath, pending);
+      return {
+        output: `[PLAN — not saved yet] Update frontmatter on ${targetPath}. Keys: ${Object.keys(fm).join(", ") || "(none)"}`,
+        pendingEdit: pending,
+      };
+    }
+    if (!file) return { output: `Error: no note matches "${query}"` };
     await app.vault.modify(file, next);
     return {
       output: `Updated frontmatter on ${file.path}. Keys: ${Object.keys(fm).join(", ") || "(none)"}`,
@@ -3683,7 +3920,7 @@ async function setFrontmatterTool(app: App, args: Record<string, unknown>): Prom
       },
     };
   } catch (e) {
-    return { output: `Error updating frontmatter on ${file.path}: ${errMsg(e)}` };
+    return { output: `Error updating frontmatter on ${file ? file.path : query}: ${errMsg(e)}` };
   }
 }
 
@@ -4908,7 +5145,7 @@ export async function executeChatTool(
       case "replace_in_note":
         return await replaceInNoteTool(app, args, execOpts);
       case "set_frontmatter":
-        return await setFrontmatterTool(app, args);
+        return await setFrontmatterTool(app, args, execOpts);
       case "delete_note":
         return await deleteNoteTool(app, args);
       case "rename_move_note":

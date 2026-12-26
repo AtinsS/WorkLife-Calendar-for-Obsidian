@@ -4,6 +4,7 @@ import {
   MAX_TOOL_ROUNDS,
   TOOLS_SYSTEM,
   buildChatSystemPrompt,
+  buildToolsSystemPrompt,
   compactToolOutputsInMessages,
   hasMalformedTextToolCall,
   parseTextToolCalls,
@@ -621,5 +622,72 @@ describe("runChatAgent — MiMo reasoning, 400 recovery, length & text tool call
     expect(disabled).not.toContain("Алекс");
     expect(disabled).toContain("do NOT address the user by personal name");
     expect(disabled).toContain("Создатель плагина AtinsS");
+  });
+
+  it("keeps system prompt compact on normal commands while injecting full creator identity on identity questions", () => {
+    const taskPrompt = buildChatSystemPrompt({
+      style: "open",
+      toolsOn: true,
+      webSearchOn: true,
+      planNoteEditsOn: true,
+      userText: "добавь задачу на завтра",
+      activeGroups: ["tasks"],
+      hasEnableTools: true,
+      hasUpdatePlan: false,
+    });
+    expect(taskPrompt).not.toContain("Plugin & creator identity:");
+    expect(taskPrompt).toContain("WorkLife Calendar");
+    expect(taskPrompt).toContain("Tool rules:");
+    expect(taskPrompt).not.toContain("fetch_pages");
+    expect(taskPrompt).not.toContain("replace_in_note");
+    expect(taskPrompt).not.toContain("Plan → Apply mode is ON");
+
+    const identityPrompt = buildChatSystemPrompt({
+      style: "open",
+      toolsOn: false,
+      webSearchOn: false,
+      userText: "кто тебя создал?",
+    });
+    expect(identityPrompt).toContain("Plugin & creator identity:");
+    expect(identityPrompt).toContain("Создатель плагина AtinsS — GitHub: https://github.com/AtinsS");
+
+    const skippedWebPrompt = buildChatSystemPrompt({
+      style: "open",
+      toolsOn: true,
+      webSearchOn: true,
+      webOutcome: "skipped",
+      activeGroups: ["web"],
+      webToolsActive: true,
+      userText: "найди вики ру и прицепи ссылки",
+    });
+    expect(skippedWebPrompt).toContain("Web access is available via your web tools");
+  });
+
+  it("strips dynamic Tool rules on HTTP 400 when backend rejects tools", async () => {
+    streamMock
+      .mockRejectedValueOnce(new Error("OLLAMA HTTP 400: tool support missing"))
+      .mockResolvedValueOnce("Plain answer");
+
+    const dynamicRule = buildToolsSystemPrompt({
+      activeGroups: ["tasks"],
+      hasEnableTools: true,
+    });
+    const messages: AiChatMessage[] = [
+      { role: "system", content: `Base prompt.\n\n${dynamicRule}` },
+      { role: "user", content: "добавь задачу" },
+    ];
+    const res = await runChatAgent({
+      app: appStub,
+      conn: openaiMimo,
+      model: "mimo-v2.6-pro",
+      messages,
+      toolsOn: true,
+      tools: sampleTools,
+      signal: new AbortController().signal,
+      think: false,
+    });
+    expect(res.text).toBe("Plain answer");
+    expect(messages[0].content).toContain("Base prompt.");
+    expect(messages[0].content).not.toContain("Tool rules:");
   });
 });

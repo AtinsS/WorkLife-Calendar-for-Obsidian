@@ -1021,3 +1021,284 @@ it("shows what each plan step is doing live and what was done + executed tools o
     expect(root.querySelector(".ai-ask-msg-plan .ai-ask-step-tools-list")?.textContent).toContain("analyze_data");
   });
 });
+
+describe("AiAskChat.send — token-saving guards (tools, auto-open note, auto-search)", () => {
+  it("skips web planner, vault search, and auto-open note body on standalone task commands", async () => {
+    const bigNoteContent = `# Giant Note\n${"SECRET_OPEN_NOTE_BODY ".repeat(200)}`;
+    const openFile = { path: "OpenTab.md", basename: "OpenTab", extension: "md", stat: { mtime: 123 } };
+    const readSpy = jest.fn().mockResolvedValue(bigNoteContent);
+    const app = {
+      workspace: { getActiveViewOfType: () => ({ file: openFile }) },
+      vault: {
+        getMarkdownFiles: () => [openFile],
+        cachedRead: readSpy,
+        getAbstractFileByPath: () => null,
+      },
+    } as never;
+
+    settings.update((s) => ({
+      ...s,
+      aiWebSearchEnabled: true,
+      aiVaultRetrieveEnabled: true,
+      aiChatToolsEnabled: true,
+      aiChatThinking: false,
+      aiPlanNoteEdits: false,
+      aiChatAnalystMode: false,
+    }));
+
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    // Constructor with no explicit files calls resolveActiveFiles(app) → OpenTab.md is auto-followed.
+    const chat = new AiAskChat(app, root) as unknown as SendableChat & {
+      setContext: (files: unknown[], label?: string, opts?: { autoFollowed?: boolean }) => void;
+    };
+    chat.mount();
+
+    streamMock.mockResolvedValueOnce("Задача добавлена.");
+    chat.prefill("добавь задачу на завтра");
+    await chat.send();
+
+    // Exactly ONE streamAiChat call (web planner skipped!).
+    expect(streamMock).toHaveBeenCalledTimes(1);
+    // Auto-open note body was NOT injected on a standalone task command.
+    expect(readSpy).not.toHaveBeenCalled();
+
+    const messages = streamMock.mock.calls[0][2];
+    const toolNames = (streamMock.mock.calls[0][3]?.tools ?? []).map((t) => t.name);
+    expect(toolNames).toContain("create_task");
+    expect(toolNames).toContain("enable_tools");
+    expect(toolNames).not.toContain("manage_events");
+    expect(toolNames).not.toContain("read_note");
+    expect(toolNames).not.toContain("vault_stats");
+    expect(toolNames).not.toContain("update_plan");
+    expect(String(messages[0].content)).not.toContain("Plugin & creator identity:");
+    expect(String(messages[messages.length - 1].content)).not.toContain("SECRET_OPEN_NOTE_BODY");
+  });
+
+  it("sends zero tools and skips auto-open note on simple math even when a note is open", async () => {
+    const openFile = { path: "OpenTab.md", basename: "OpenTab", extension: "md", stat: { mtime: 123 } };
+    const readSpy = jest.fn().mockResolvedValue("OPEN_NOTE_TEXT");
+    const app = {
+      workspace: { getActiveViewOfType: () => ({ file: openFile }) },
+      vault: {
+        getMarkdownFiles: () => [openFile],
+        cachedRead: readSpy,
+        getAbstractFileByPath: () => null,
+      },
+    } as never;
+
+    settings.update((s) => ({
+      ...s,
+      aiWebSearchEnabled: true,
+      aiVaultRetrieveEnabled: true,
+      aiChatToolsEnabled: true,
+      aiChatAnalystMode: false,
+    }));
+
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const chat = new AiAskChat(app, root) as unknown as SendableChat;
+    chat.mount();
+
+    streamMock.mockResolvedValueOnce("4");
+    chat.prefill("сколько будет 2+2");
+    await chat.send();
+
+    expect(streamMock).toHaveBeenCalledTimes(1);
+    expect(streamMock.mock.calls[0][3]?.tools).toBeUndefined();
+    expect(readSpy).not.toHaveBeenCalled();
+  });
+
+  it("invalidates injectedNoteStamps after earlier note-carrying turns fall out of the sliding history window", async () => {
+    const noteBody = "# Guide\nORIGINAL_GUIDE_CONTENT";
+    const guideFile = { path: "Guide.md", basename: "Guide", extension: "md", stat: { mtime: 100 } };
+    const app = {
+      workspace: { getActiveViewOfType: () => null },
+      vault: {
+        getMarkdownFiles: () => [guideFile],
+        cachedRead: () => Promise.resolve(noteBody),
+        getAbstractFileByPath: () => null,
+      },
+    } as never;
+
+    settings.update((s) => ({
+      ...s,
+      aiWebSearchEnabled: false,
+      aiVaultRetrieveEnabled: false,
+      aiChatToolsEnabled: true,
+      aiChatAnalystMode: false,
+    }));
+
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    // Explicitly attached note.
+    const chat = new AiAskChat(app, root, [guideFile as never], "Guide") as unknown as SendableChat & {
+      messages: Array<{ role: "user" | "assistant"; text: string }>;
+    };
+    chat.mount();
+
+    // Seed a long conversation where turn 0 had the full guide, followed by 12 huge turns that push turn 0 out of the 14k window.
+    const huge = "длинный текст ".repeat(500);
+    chat.messages = [{ role: "user", text: `переделай второй абзац\nNote context:\n### Guide.md\n${noteBody}` }];
+    for (let i = 0; i < 12; i++) {
+      chat.messages.push({ role: "assistant", text: `${huge} ${i}` });
+      chat.messages.push({ role: "user", text: `переделай второй абзац шаг ${i}` });
+    }
+
+    // Set an existing stamp as if turn 0 had injected Guide.md in full.
+    const internal = chat as unknown as {
+      injectedNoteStamps: Map<string, { mtime: number; length: number }>;
+      injectedNoteMsgByPath: Map<string, unknown>;
+    };
+    internal.injectedNoteStamps.set("Guide.md", { mtime: 100, length: noteBody.length });
+    internal.injectedNoteMsgByPath.set("Guide.md", chat.messages[0]);
+
+    streamMock.mockResolvedValueOnce("Готово.");
+    chat.prefill("переделай второй абзац");
+    await chat.send();
+
+    // Because turn 0 fell out of the 14k sliding history window, Guide.md must have been re-injected in full (not as "unchanged").
+    const sentMessages = streamMock.mock.calls[0][2];
+    const lastUserMsg = String(sentMessages[sentMessages.length - 1].content);
+    expect(lastUserMsg).toContain("ORIGINAL_GUIDE_CONTENT");
+    expect(lastUserMsg).not.toContain("unchanged — full content was already provided earlier");
+  });
+});
+
+describe("AiAskChat.send — note creation preview modal & default Plan -> Apply", () => {
+  function makeVaultApp(initialStore: Record<string, string> = {}) {
+    const store: Record<string, string> = { ...initialStore };
+    const makeFileStub = (p: string) => ({
+      path: p,
+      basename: p.replace(/\.md$/i, "").split("/").pop() || p,
+      extension: "md",
+      stat: { mtime: 1 },
+    });
+    const app = {
+      workspace: { getActiveViewOfType: () => null, getLeaf: () => ({ openFile: jest.fn() }) },
+      vault: {
+        getMarkdownFiles: () => Object.keys(store).map(makeFileStub),
+        cachedRead: (f: { path: string }) => Promise.resolve(store[f.path] ?? ""),
+        read: (f: { path: string }) => Promise.resolve(store[f.path] ?? ""),
+        getAbstractFileByPath: (p: string) => (store[p] !== undefined ? makeFileStub(p) : null),
+        create: (p: string, content: string) => {
+          store[p] = content;
+          return Promise.resolve(makeFileStub(p));
+        },
+        modify: (f: { path: string }, next: string) => {
+          store[f.path] = next;
+          return Promise.resolve();
+        },
+        createFolder: () => Promise.resolve(),
+      },
+    } as never;
+    return { app, store };
+  }
+
+  it("enables Plan -> Apply by default, opens preview modal on note creation, and saves edited text on Apply", async () => {
+    settings.update((s) => ({
+      ...s,
+      aiWebSearchEnabled: false,
+      aiVaultRetrieveEnabled: false,
+      aiChatToolsEnabled: true,
+      aiPlanNoteEdits: undefined,
+      aiChatAnalystMode: false,
+    }));
+    const { app, store } = makeVaultApp();
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const chat = new AiAskChat(app, root, [], "ctx") as unknown as SendableChat;
+    chat.mount();
+
+    const realExecute = jest.requireActual("../aiChatTools").executeChatTool as typeof executeChatTool;
+    toolExecMock.mockImplementation((appArg, call, sig, opts) => realExecute(appArg, call, sig, opts));
+
+    streamMock
+      .mockImplementationOnce((_c, _m, _o, opts) => {
+        opts?.onToolCalls?.([
+          toolCall("create_note", { title: "Итоги встречи", content: "# Итоги встречи\nПункт 1" }),
+          toolCall("append_note", { path: "Итоги встречи.md", content: "Пункт 2" }),
+        ]);
+        return Promise.resolve("");
+      })
+      .mockResolvedValueOnce("Подготовил заметку «Итоги встречи».");
+
+    chat.prefill("создай заметку Итоги встречи");
+    await chat.send();
+
+    // Vault must NOT be touched before Apply.
+    expect(store["Итоги встречи.md"]).toBeUndefined();
+    // Plan card rendered with Preview button.
+    expect(root.querySelector(".ai-ask-plan-card")).not.toBeNull();
+    expect(root.querySelector(".ai-ask-plan-preview-btn")).not.toBeNull();
+
+    // Preview modal opened automatically on Preview tab for newly created note.
+    const modal = document.querySelector(".ai-note-preview-modal");
+    expect(modal).not.toBeNull();
+    expect(modal?.querySelector(".ai-note-preview-action.is-created")).not.toBeNull();
+    expect(modal?.querySelector(".ai-note-preview-markdown")?.textContent).toContain("Пункт 2");
+
+    // Switch to Edit tab, tweak the note text, and click Apply.
+    (modal?.querySelector('.ai-note-preview-tab[data-tab="edit"]') as HTMLButtonElement).click();
+    const editor = modal?.querySelector(".ai-note-preview-editor") as HTMLTextAreaElement;
+    expect(editor.value).toContain("Пункт 2");
+    editor.value = "# Итоги встречи\nПункт 1\nПункт 2 (проверено)\n";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+
+    (modal?.querySelector(".ai-note-preview-apply") as HTMLButtonElement).click();
+    await new Promise((r) => window.setTimeout(r, 25));
+
+    expect(store["Итоги встречи.md"]).toBe("# Итоги встречи\nПункт 1\nПункт 2 (проверено)\n");
+    expect(document.querySelector(".ai-note-preview-modal")).toBeNull();
+    expect(root.querySelector(".ai-ask-plan-card")).toBeNull();
+    expect(root.querySelector(".ai-ask-note-edit-chip")?.textContent).toContain("Итоги встречи");
+  });
+
+  it("keeps vault untouched when user clicks Cancel in the auto-opened preview modal", async () => {
+    settings.update((s) => ({
+      ...s,
+      aiWebSearchEnabled: false,
+      aiVaultRetrieveEnabled: false,
+      aiChatToolsEnabled: true,
+      aiPlanNoteEdits: undefined,
+      aiChatAnalystMode: false,
+    }));
+    const { app, store } = makeVaultApp({ "Notes.md": "# Notes\nInitial\n" });
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const chat = new AiAskChat(app, root, [], "ctx") as unknown as SendableChat;
+    chat.mount();
+
+    const realExecute = jest.requireActual("../aiChatTools").executeChatTool as typeof executeChatTool;
+    toolExecMock.mockImplementation((appArg, call, sig, opts) => realExecute(appArg, call, sig, opts));
+
+    streamMock
+      .mockImplementationOnce((_c, _m, _o, opts) => {
+        opts?.onToolCalls?.([
+          toolCall("replace_in_note", {
+            path: "Notes.md",
+            edits: [{ find: "Initial", replace: "Changed" }],
+          }),
+        ]);
+        return Promise.resolve("");
+      })
+      .mockResolvedValueOnce("Предложил правку в Notes.md.");
+
+    chat.prefill("измени заметку Notes");
+    await chat.send();
+
+    expect(store["Notes.md"]).toBe("# Notes\nInitial\n");
+    const modal = document.querySelector(".ai-note-preview-modal");
+    expect(modal).not.toBeNull();
+    // Existing note opens on diff tab showing removed & added lines.
+    expect(modal?.querySelector(".ai-note-diff-row.is-remove")?.textContent).toContain("Initial");
+    expect(modal?.querySelector(".ai-note-diff-row.is-add")?.textContent).toContain("Changed");
+
+    (modal?.querySelector(".ai-note-preview-cancel") as HTMLButtonElement).click();
+    await new Promise((r) => window.setTimeout(r, 15));
+
+    expect(store["Notes.md"]).toBe("# Notes\nInitial\n");
+    expect(document.querySelector(".ai-note-preview-modal")).toBeNull();
+    expect(root.querySelector(".ai-ask-plan-card")).toBeNull();
+  });
+});

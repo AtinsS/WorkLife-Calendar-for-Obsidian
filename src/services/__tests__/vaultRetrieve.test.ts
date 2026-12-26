@@ -1,7 +1,9 @@
 import {
   formatRetrievedNotes,
+  hasExplicitVaultIntent,
   isRetrievableQuery,
   retrieveVaultContext,
+  shouldSkipVaultAutoRetrieve,
 } from "../vaultSearch";
 
 describe("isRetrievableQuery", () => {
@@ -96,5 +98,56 @@ describe("retrieveVaultContext", () => {
       maxCharsPerNote: 400,
     });
     expect(hit.context).toContain("read_note");
+  });
+
+  it("skips auto-retrieval for task commands, math, and coding questions unless vault is explicitly mentioned, and filters weak noise hits", async () => {
+    const noisyVault = [
+      { path: "Tasks.md", basename: "Tasks", mtime: Date.now() },
+      { path: "RegexNotes.md", basename: "RegexNotes", mtime: Date.now() },
+      { path: "Stray.md", basename: "Stray", mtime: Date.now() },
+    ];
+    const noisyContents: Record<string, string> = {
+      "Tasks.md": "Задачи на завтра: добавить задачу в календарь.",
+      "RegexNotes.md": "Как написать регулярку для поиска строк.",
+      "Stray.md": "Один раз случайно упомянули квантовую физику вскользь.",
+    };
+    const readNoisy = (f: { path: string }) => Promise.resolve(noisyContents[f.path] ?? "");
+
+    expect(shouldSkipVaultAutoRetrieve("добавь задачу на завтра")).toBe(true);
+    expect(shouldSkipVaultAutoRetrieve("сколько будет 2+2")).toBe(true);
+    expect(shouldSkipVaultAutoRetrieve("как написать регулярку")).toBe(true);
+    expect(shouldSkipVaultAutoRetrieve("найди заметки про задачи на завтра")).toBe(false);
+    expect(hasExplicitVaultIntent("найди заметки про задачи на завтра")).toBe(true);
+
+    const taskRes = await retrieveVaultContext({
+      files: noisyVault,
+      read: readNoisy,
+      query: "добавь задачу на завтра",
+    });
+    expect(taskRes.context).toBe("");
+    expect(taskRes.paths).toEqual([]);
+
+    const regexRes = await retrieveVaultContext({
+      files: noisyVault,
+      read: readNoisy,
+      query: "как написать регулярку",
+    });
+    expect(regexRes.context).toBe("");
+
+    // Weak single-word body noise hit is filtered out by default minScore=10.
+    const weakHit = await retrieveVaultContext({
+      files: [{ path: "Stray.md", basename: "Stray", mtime: Date.now() }],
+      read: readNoisy,
+      query: "расскажи подробнее про квантовую физику и её применение в вычислениях",
+    });
+    expect(weakHit.paths).toEqual([]);
+
+    // Explicit vault mention on the same topic DOES retrieve.
+    const explicitHit = await retrieveVaultContext({
+      files: noisyVault,
+      read: readNoisy,
+      query: "что в заметках про задачи на завтра?",
+    });
+    expect(explicitHit.paths).toContain("Tasks.md");
   });
 });

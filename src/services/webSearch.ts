@@ -101,6 +101,51 @@ export function extractKeywords(text: string, limit = 12): string[] {
   return out;
 }
 
+const EXPLICIT_LIVE_WEB_TRIGGER_RE =
+  /интернет|internet|веб(?=$|[\s,!?.…:;])|web\b|сайт|site\b|погугл|загугл|новост|news\b|свеж|актуальн|последн|цен[аыу]|price|сто[ия]т|купить|билет|курс\s+(?:валют|доллар|евро|рубл|крипт|биткоин)|котировк|погод|прогноз|верси[яию]|version\b|релиз|документац|docs\b|api\b|стать[яию]|article|обзор|отзыв|ваканси|vacanc|расписани[ея]\s+(?:поезд|самол|кино|автобус)|вики|wiki|202[4-9]\b|203\d\b/i;
+
+const TOOL_DRIVEN_WEB_RE =
+  /прицепи\s+(?:гипер)?ссылк|вики|wiki|follow_links|web_research|analyze_sources|analyze_data|открой\s+сайт|зайди\s+на\s+сайт|перейди\s+по\s+ссылк|пройди\s+по\s+ссылк/i;
+
+const SELF_CONTAINED_TASK_OR_CAL_RE =
+  /^(?:пожалуйста[\s,]+)?(?:добавь|создай|поставь|запиши|запланируй|перенеси|сдвинь|выполни|заверши|закрой|отметь|удали|убери|покажи|выведи|перечисли)\s+(?:мне\s+)?(?:задач|таск|событи|встреч|дело)|что\s+у\s+меня\s+в\s+задачах|задачи\s+на\s+(?:сегодня|завтра|недел)|добавь\s+в\s+календар|что\s+у\s+меня\s+(?:сегодня|завтра)/i;
+
+const NOTE_ACTION_RE =
+  /^(?:пожалуйста[\s,]+)?(?:созда[йть]+|допиши|перепиши|переделай|отредактируй|замени\s+в|сократи)\s+(?:этот\s+|первый\s+|второй\s+|последний\s+)?(?:заметк|текст|абзац|раздел|файл)|^(?:что\s+в\s+(?:этой|моей)\s+заметк|перескажи\s+(?:эту|этот|заметк|файл|текст)|кратко\s+перескажи)/i;
+
+const LOCAL_MATH_CODE_WRITING_RE =
+  /^(?:сколько\s+будет\s+[\d\s+\-*/×÷().=?:]+|посчитай\s+[\d\s+\-*/×÷().=?:]+|how\s+much\s+is\s+[\d\s+\-*/×÷().=?:]+|[\d\s+\-*/×÷().=?:]+)[\s!?.…]*$|как\s+(?:написать|сделать|реализовать|отсортировать|настроить)\s+(?:регуляр|функци|скрипт|код|sql|regex|python|javascript|typescript|git\b|css|html)|напиши\s+(?:регуляр|функци|скрипт|код|sql|тест|класс|формул|письм|текст|стих|рассказ|поздравлен)|объясни\s+(?:разницу|как\s+работает|что\s+такое)|переведи\s+(?:на|это|текст|фраз|предложение)|перефразир|придумай\s+(?:\d+\s+)?(?:назван|иде[юи]|вариант|пример)/i;
+
+/**
+ * Fast heuristic gate BEFORE calling the small web-planner model or fetching pages.
+ * Skips pre-turn web search on greetings, math, standalone task/calendar/note commands,
+ * explicit vault queries (without live-web cues), local coding/writing questions,
+ * explicit URLs, and tool-driven web requests that the agent handles directly.
+ */
+export function shouldSkipPreTurnWebSearch(
+  text: string,
+  opts?: { vaultIntent?: boolean; analystMode?: boolean },
+): boolean {
+  if (opts?.analystMode) return true;
+  const t = (text || "").trim();
+  if (!t) return true;
+  if (/https?:\/\/[^\s"'<>()[\]]+/i.test(t)) return true;
+  if (TOOL_DRIVEN_WEB_RE.test(t)) return true;
+  if (
+    /^(?:привет|здравствуй|спасибо|благодарю|пока|ок|окей|ага|угу|да|нет|ладно|понял|хорошо|thanks|ok|okay|hi|hello|bye)[\s!?.…]*$/i.test(
+      t,
+    )
+  ) {
+    return true;
+  }
+  const hasLiveTrigger = EXPLICIT_LIVE_WEB_TRIGGER_RE.test(t);
+  if (opts?.vaultIntent && !hasLiveTrigger) return true;
+  if (SELF_CONTAINED_TASK_OR_CAL_RE.test(t) && !hasLiveTrigger) return true;
+  if (NOTE_ACTION_RE.test(t) && !hasLiveTrigger) return true;
+  if (LOCAL_MATH_CODE_WRITING_RE.test(t) && !hasLiveTrigger) return true;
+  return false;
+}
+
 /**
  * Build a search query that respects conversation + note topic.
  * - Pure chit-chat («как тебе идея?») does NOT become a query by itself.

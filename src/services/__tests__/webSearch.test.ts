@@ -13,6 +13,7 @@ import {
   parseSearchPlan,
   parseSiteSearchQuery,
   searchWeb,
+  shouldSkipPreTurnWebSearch,
   simplifySearchQuery,
 } from "../webSearch";
 
@@ -307,5 +308,29 @@ describe("resilient web_search (site: MediaWiki, cache, optional APIs)", () => {
     expect(extractDirectProbeUrlFromQuery("site:jobs.friend.work/skillbox")).toBe(
       "https://jobs.friend.work/skillbox",
     );
+  });
+});
+
+describe("shouldSkipPreTurnWebSearch", () => {
+  it("skips pre-turn web search on greetings, math, task/note/vault commands, coding questions, and explicit tool web requests", () => {
+    expect(shouldSkipPreTurnWebSearch("привет")).toBe(true);
+    expect(shouldSkipPreTurnWebSearch("сколько будет 2+2")).toBe(true);
+    expect(shouldSkipPreTurnWebSearch("добавь задачу на завтра")).toBe(true);
+    expect(shouldSkipPreTurnWebSearch("что у меня в задачах")).toBe(true);
+    expect(shouldSkipPreTurnWebSearch("создай заметку про встречу")).toBe(true);
+    expect(shouldSkipPreTurnWebSearch("переделай второй абзац")).toBe(true);
+    expect(shouldSkipPreTurnWebSearch("как написать регулярку")).toBe(true);
+    expect(shouldSkipPreTurnWebSearch("объясни разницу между let и const")).toBe(true);
+    expect(shouldSkipPreTurnWebSearch("прицепи гиперссылки в заметку")).toBe(true);
+    expect(shouldSkipPreTurnWebSearch("найди бюджет на март", { vaultIntent: true })).toBe(true);
+    expect(shouldSkipPreTurnWebSearch("https://example.com/page")).toBe(true);
+    expect(shouldSkipPreTurnWebSearch("проанализируй данные", { analystMode: true })).toBe(true);
+  });
+
+  it("allows pre-turn web search for live factual, news, pricing, and freshness questions", () => {
+    expect(shouldSkipPreTurnWebSearch("какая сейчас версия Obsidian?")).toBe(false);
+    expect(shouldSkipPreTurnWebSearch("курс доллара сегодня")).toBe(false);
+    expect(shouldSkipPreTurnWebSearch("цена iPhone 17 в 2026 году")).toBe(false);
+    expect(shouldSkipPreTurnWebSearch("какие новости ИИ за последнюю неделю?")).toBe(false);
   });
 });

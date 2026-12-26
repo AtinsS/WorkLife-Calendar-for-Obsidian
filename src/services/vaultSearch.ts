@@ -584,6 +584,35 @@ export function formatPassageHits(query: string, hits: PassageHit[]): string {
 const RETRIEVABLE_SKIP =
   /^(ок|окей|ага|угу|спасибо|привет|пока|да|нет|ладно|понял|хорошо|норм|класс|супер|thanks|ok|okay|yes|no|hi|hello|bye|got it|cool|nice)[\s!?.…]*$/i;
 
+const EXPLICIT_VAULT_INTENT_RE =
+  /заметк|хранилищ|vault|в\s+заметках|по\s+заметкам|из\s+заметк|по\s+(?:мо[её]й|этой)\s+заметке|найди|поищи|отыщи|файл|\.md\b|викиссылк|backlink/i;
+
+const VAULT_SKIP_MATH_RE =
+  /^(?:сколько\s+будет\s+[\d\s+\-*/×÷().=?:]+|посчитай\s+[\d\s+\-*/×÷().=?:]+|how\s+much\s+is\s+[\d\s+\-*/×÷().=?:]+|[\d\s+\-*/×÷().=?:]+)[\s!?.…]*$/i;
+
+const VAULT_SKIP_TASK_CMD_RE =
+  /^(?:пожалуйста[\s,]+)?(?:добавь|создай|поставь|запиши|запланируй|перенеси|сдвинь|выполни|заверши|закрой|отметь|удали|убери|покажи|выведи|перечисли)\s+(?:мне\s+)?(?:задач|таск|событи|встреч|дело)|что\s+у\s+меня\s+в\s+задачах|задачи\s+на\s+(?:сегодня|завтра|недел)/i;
+
+const VAULT_SKIP_GENERAL_CODE_OR_WEB_RE =
+  /https?:\/\/|зайди\s+на\s+сайт|открой\s+сайт|погугли|загугл|найди\s+в\s+интернете|как\s+(?:написать|сделать|реализовать|отсортировать|настроить)\s+(?:регуляр|функци|скрипт|код|sql|regex|python|javascript|typescript|git\b|css|html)|напиши\s+(?:регуляр|функци|скрипт|код|sql|тест|класс|формул|письм|стих)|объясни\s+(?:разницу|как\s+работает|что\s+такое)|переведи\s+|придумай\s+(?:\d+\s+)?(?:назван|иде[юи]|вариант)/i;
+
+export function hasExplicitVaultIntent(query: string): boolean {
+  const q = (query || "").trim();
+  if (!q) return false;
+  return EXPLICIT_VAULT_INTENT_RE.test(q);
+}
+
+export function shouldSkipVaultAutoRetrieve(query: string): boolean {
+  const q = (query || "").trim();
+  if (!q) return true;
+  if (!isRetrievableQuery(q)) return true;
+  if (hasExplicitVaultIntent(q)) return false;
+  if (VAULT_SKIP_MATH_RE.test(q)) return true;
+  if (VAULT_SKIP_TASK_CMD_RE.test(q)) return true;
+  if (VAULT_SKIP_GENERAL_CODE_OR_WEB_RE.test(q)) return true;
+  return false;
+}
+
 export function isRetrievableQuery(query: string): boolean {
   const q = (query || "").trim();
   if (!q) return false;
@@ -620,7 +649,8 @@ export function formatRetrievedNotes(
 
 /**
  * Rank vault notes for the current message and build a compact context block.
- * Skips trivial messages and already-attached paths. Never throws.
+ * Skips trivial messages, explicit task/calendar/code/web commands (unless vault
+ * was mentioned), already-attached paths, and weak noise hits below `minScore`. Never throws.
  */
 export async function retrieveVaultContext(opts: {
   files: Array<{ path: string; basename: string; mtime?: number }>;
@@ -630,12 +660,18 @@ export async function retrieveVaultContext(opts: {
   excludePaths?: Iterable<string>;
   limit?: number;
   maxCharsPerNote?: number;
+  /** Minimum relevance score to include a note (default: 4 on explicit vault intent, 10 otherwise). */
+  minScore?: number;
 }): Promise<{ context: string; paths: string[] }> {
   if (!isRetrievableQuery(opts.query)) return { context: "", paths: [] };
+  if (opts.minScore === undefined && shouldSkipVaultAutoRetrieve(opts.query)) {
+    return { context: "", paths: [] };
+  }
 
   const exclude = new Set(opts.excludePaths ?? []);
   const limit = Math.max(1, Math.min(5, opts.limit ?? 3));
   const maxChars = Math.max(200, Math.min(8000, opts.maxCharsPerNote ?? 4000));
+  const minScore = opts.minScore ?? (hasExplicitVaultIntent(opts.query) ? 4 : 10);
 
   let hits = await rankNotes(
     opts.files.filter((f) => !exclude.has(f.path)),
@@ -648,7 +684,9 @@ export async function retrieveVaultContext(opts: {
       contextLines: 1,
     },
   );
-  hits = hits.filter((h) => !exclude.has(h.path)).slice(0, limit);
+  hits = hits
+    .filter((h) => !exclude.has(h.path) && h.score >= minScore)
+    .slice(0, limit);
   if (hits.length === 0) return { context: "", paths: [] };
 
   const notes: RetrievedNote[] = [];

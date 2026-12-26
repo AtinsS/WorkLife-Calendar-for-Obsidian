@@ -26,7 +26,9 @@ import {
 } from "./chatAgent";
 import {
   filterEnabledTools,
-  isCasualChatMessage,
+  isCasualOrSimpleQuery,
+  isSelfContainedTaskOrCalendarCommand,
+  referencesOpenNote,
   selectToolsForTurn,
   applyPendingNoteEdits,
   type ChatPlanStep,
@@ -36,6 +38,10 @@ import { formatDiffBadge } from "./noteEditVerify";
 import { openChatPicker } from "./ChatPickerModal";
 import { openChatInfoModal } from "./ChatInfoModal";
 import { openChatToolsModal } from "./ChatToolsModal";
+import {
+  openNoteEditPreviewModal,
+  type NoteEditPreviewModal,
+} from "./NoteEditPreviewModal";
 import {
   classifySpeechError,
   detectSpeechLang,
@@ -64,11 +70,16 @@ import {
   parseSearchPlan,
   SEARCH_PLAN_SYSTEM,
   searchWeb,
+  shouldSkipPreTurnWebSearch,
   type SearchPlan,
   type WebSearchResult,
 } from "./webSearch";
 import { fetchTopPages, withTimeout } from "./pageFetch";
-import { retrieveVaultContext } from "./vaultSearch";
+import {
+  hasExplicitVaultIntent,
+  retrieveVaultContext,
+  shouldSkipVaultAutoRetrieve,
+} from "./vaultSearch";
 import { errorMessage } from "../utils/sanitize";
 import { renderInline, renderMarkdown, renderStreamingMarkdown } from "../ui/markdown";
 import {
@@ -94,6 +105,7 @@ import {
 
 const MAX_CONTEXT_CHARS = 40000;
 const MAX_CONTEXT_NOTE_CHARS = 20000;
+const MAX_AUTO_NOTE_CHARS = 6000;
 const MAX_FILES = 12;
 const MAX_MSG_CHARS = 6000;
 const MAX_SELECTION_CHARS = 8000;
@@ -206,6 +218,8 @@ export class AiAskChat {
   private msgToolUndo = new WeakMap<ChatMsg, () => Promise<void>>();
   /** Pending unapplied Plan → Apply note edits keyed by ChatMsg object. */
   private pendingPlansByMsg = new WeakMap<ChatMsg, PendingNoteEdit[]>();
+  /** Currently open note preview modal (if any) so switching chat / applying closes it cleanly. */
+  private activePreviewModal: NoteEditPreviewModal | null = null;
   private lastWebSources: Array<{ title: string; url: string; snippet: string }> = [];
   /** Why the last turn has (no) web context — drives the system-prompt wording. */
   private lastWebOutcome: "off" | "skipped" | "empty" | "ok" = "off";
@@ -219,6 +233,12 @@ export class AiAskChat {
   private liveToolsEl: HTMLElement | null = null;
   /** Snapshots of attached notes already injected in full during this runtime chat. */
   private injectedNoteStamps = new Map<string, InjectedNoteStamp>();
+  /** Tracks which user message carried each full note injection so history truncation invalidates stale stamps. */
+  private injectedNoteMsgByPath = new Map<string, ChatMsg>();
+  /** Auto-followed Obsidian active-tab note paths (not explicitly pinned / @-mentioned / asked). */
+  private autoFollowedPaths = new Set<string>();
+  /** Auto-retrieved vault notes already injected into the active history window (prevents turn-to-turn duplication). */
+  private injectedVaultStamps = new Map<string, { mtime: number; length: number; msg: ChatMsg }>();
   /** @-mention popup over the composer. */
   private mentionEl: HTMLElement | null = null;
   private mentionQuery = "";
@@ -246,9 +266,15 @@ export class AiAskChat {
       this.pinnedPaths = resolved.pinnedPaths;
       this.contextLabel = restored.contextLabel || labelForFiles(this.files);
       this.messages = restored.messages;
+      this.autoFollowedPaths.clear();
     } else {
       this.files = files ? files.slice(0, MAX_FILES) : resolveActiveFiles(app);
       this.contextLabel = label || labelForFiles(this.files);
+      if (!files) {
+        for (const f of this.files) {
+          if (!this.pinnedPaths.has(f.path)) this.autoFollowedPaths.add(f.path);
+        }
+      }
     }
     const opts = get(settings) as {
       userName?: string;
@@ -266,7 +292,7 @@ export class AiAskChat {
     this.webSearchOn = opts.aiWebSearchEnabled === true;
     this.vaultRetrieveOn = opts.aiVaultRetrieveEnabled !== false;
     this.thinkingOn = opts.aiChatThinking === true;
-    this.planNoteEditsOn = opts.aiPlanNoteEdits === true;
+    this.planNoteEditsOn = opts.aiPlanNoteEdits !== false;
     this.analystModeOn = opts.aiChatAnalystMode === true;
   }
 
@@ -296,7 +322,11 @@ export class AiAskChat {
   /** Attach the multi-session store (called once from the view after load). */
   attachStore(store: AiChatStore, sessionId?: string): void {
     this.store = store;
+    this.activePreviewModal?.close();
+    this.activePreviewModal = null;
     this.injectedNoteStamps.clear();
+    this.injectedNoteMsgByPath.clear();
+    this.injectedVaultStamps.clear();
     this.msgToolUndo = new WeakMap();
     this.pendingPlansByMsg = new WeakMap();
     const active =
@@ -310,6 +340,7 @@ export class AiAskChat {
       this.pinnedPaths = resolved.pinnedPaths;
       this.contextLabel = active.contextLabel || labelForFiles(this.files);
       this.messages = active.messages;
+      this.autoFollowedPaths.clear();
     } else if (!this.sessionId) {
       this.sessionId = createAiChatSession({
         files: [],
@@ -325,8 +356,12 @@ export class AiAskChat {
     this.abort?.abort();
     this.abort = null;
     this.isRunning = false;
+    this.activePreviewModal?.close();
+    this.activePreviewModal = null;
     this.messages = [];
     this.injectedNoteStamps.clear();
+    this.injectedNoteMsgByPath.clear();
+    this.injectedVaultStamps.clear();
     this.msgToolUndo = new WeakMap();
     this.pendingPlansByMsg = new WeakMap();
     this.lastWebSources = [];
@@ -360,7 +395,11 @@ export class AiAskChat {
     const session = this.store.sessions.find((s) => s.id === id);
     if (!session) return;
     this.sessionId = session.id;
+    this.activePreviewModal?.close();
+    this.activePreviewModal = null;
     this.injectedNoteStamps.clear();
+    this.injectedNoteMsgByPath.clear();
+    this.injectedVaultStamps.clear();
     this.msgToolUndo = new WeakMap();
     this.pendingPlansByMsg = new WeakMap();
     const resolved = resolveSnapshotFiles(this.app, session);
@@ -652,6 +691,8 @@ export class AiAskChat {
   }
 
   destroy(): void {
+    this.activePreviewModal?.close();
+    this.activePreviewModal = null;
     this.cancelSpeech(false);
     this.abort?.abort();
     this.abort = null;
@@ -680,9 +721,33 @@ export class AiAskChat {
    * Swap the note context (e.g. re-open from another note). Keeps the
    * conversation and the pinned notes — only the unpinned entries are replaced.
    */
-  setContext(files?: TFile[], label?: string): void {
+  setContext(files?: TFile[], label?: string, opts?: { autoFollowed?: boolean }): void {
     const incoming = files ? files.slice(0, MAX_FILES) : resolveActiveFiles(this.app);
+    const prevPaths = new Set(this.files.map((f) => f.path));
     this.files = mergeContextFiles(this.files, this.pinnedPaths, incoming);
+    if (opts?.autoFollowed === true) {
+      for (const f of incoming) {
+        if (!this.pinnedPaths.has(f.path)) this.autoFollowedPaths.add(f.path);
+      }
+    } else if (opts?.autoFollowed === false || files) {
+      for (const f of incoming) {
+        this.autoFollowedPaths.delete(f.path);
+      }
+    } else {
+      for (const f of incoming) {
+        if (!this.pinnedPaths.has(f.path)) this.autoFollowedPaths.add(f.path);
+      }
+    }
+    const activePaths = new Set(this.files.map((f) => f.path));
+    for (const p of [...this.autoFollowedPaths]) {
+      if (!activePaths.has(p)) this.autoFollowedPaths.delete(p);
+    }
+    for (const p of prevPaths) {
+      if (!activePaths.has(p)) {
+        this.injectedNoteStamps.delete(p);
+        this.injectedNoteMsgByPath.delete(p);
+      }
+    }
     this.contextLabel = label || labelForFiles(this.files);
     this.contextCache = null;
     this.renderContextChip();
@@ -691,10 +756,20 @@ export class AiAskChat {
     this.persistState();
   }
 
+  /** True when at least one attached note/selection was explicitly pinned, @-mentioned, or chosen by the user. */
+  hasExplicitNoteContext(): boolean {
+    if (this.selection?.text?.trim()) return true;
+    if (this.pinnedPaths.size > 0) return true;
+    return this.files.some((f) => !this.autoFollowedPaths.has(f.path));
+  }
+
   /** Drop the whole note context — pinned included (chat keeps the conversation). */
   private clearContext(): void {
     this.files = [];
     this.pinnedPaths.clear();
+    this.autoFollowedPaths.clear();
+    this.injectedNoteStamps.clear();
+    this.injectedNoteMsgByPath.clear();
     this.contextLabel = "";
     this.contextCache = null;
     this.renderContextChip();
@@ -706,6 +781,9 @@ export class AiAskChat {
   /** Drop one note from the context (chip ✕), pinned or not. */
   private removeFile(file: TFile): void {
     this.pinnedPaths.delete(file.path);
+    this.autoFollowedPaths.delete(file.path);
+    this.injectedNoteStamps.delete(file.path);
+    this.injectedNoteMsgByPath.delete(file.path);
     this.files = this.files.filter((f) => f.path !== file.path);
     this.contextLabel = labelForFiles(this.files);
     this.contextCache = null;
@@ -718,7 +796,10 @@ export class AiAskChat {
   /** Pin/unpin one context note: pinned notes survive `setContext` swaps. */
   private togglePin(file: TFile): void {
     if (this.pinnedPaths.has(file.path)) this.pinnedPaths.delete(file.path);
-    else this.pinnedPaths.add(file.path);
+    else {
+      this.pinnedPaths.add(file.path);
+      this.autoFollowedPaths.delete(file.path);
+    }
     this.renderContextChip();
     this.persistState();
   }
@@ -1157,6 +1238,7 @@ export class AiAskChat {
       this.files = [...this.files, file].slice(0, MAX_FILES);
     }
     this.pinnedPaths.add(file.path);
+    this.autoFollowedPaths.delete(file.path);
     this.contextLabel = labelForFiles(this.files);
     this.contextCache = null;
     this.renderContextChip();
@@ -1486,37 +1568,73 @@ export class AiAskChat {
 
   /**
    * Auto-retrieve top vault notes for this message and inject them into the
-   * prompt. Saves the model a search_notes/read_note tool round-trip.
+   * prompt. Skips task/calendar/math/code/web commands, avoids mixing unrelated
+   * auto-open note tabs into the search query, and deduplicates notes already
+   * injected earlier in the active history window.
    */
   private async gatherVaultContext(
     text: string,
     noteContext?: string,
+    opts?: { explicitNoteContext?: boolean; currentUserMsg?: ChatMsg },
   ): Promise<string> {
     if (!this.vaultRetrieveOn) return "";
+    if (shouldSkipVaultAutoRetrieve(text)) return "";
+
+    const explicitVault = hasExplicitVaultIntent(text);
     const exclude = new Set<string>(this.files.map((f) => f.path));
-    // Query = the user's words, lightly grounded in the attached note topic.
-    const topic = (noteContext || "").split(/\n/).slice(0, 3).join(" ");
-    const query = `${text} ${topic}`.trim().slice(0, 400);
+    const allMdFiles = this.app.vault.getMarkdownFiles();
+    const fileByPath = new Map(allMdFiles.map((f) => [f.path, f]));
+    for (const [injectedPath, stamp] of this.injectedVaultStamps) {
+      const file = fileByPath.get(injectedPath);
+      if (file && (file.stat?.mtime ?? 0) === stamp.mtime) {
+        exclude.add(injectedPath);
+      }
+    }
+
+    // Only ground a short follow-up in noteContext when the note was explicitly attached (never auto-followed background tabs).
+    const trimmedText = (text || "").trim();
+    const allowTopic =
+      Boolean(opts?.explicitNoteContext) &&
+      Boolean(noteContext?.trim()) &&
+      !isSelfContainedTaskOrCalendarCommand(trimmedText) &&
+      (trimmedText.length <= 50 ||
+        /^(?:а\s+|как\s+это|что\s+насч[её]т|сравни|как\s+соотносится)/i.test(trimmedText));
+    const topic = allowTopic ? (noteContext || "").split(/\n/).slice(0, 3).join(" ") : "";
+    const query = `${trimmedText} ${topic}`.trim().slice(0, 400);
 
     try {
       const { context, paths } = await retrieveVaultContext({
-        files: this.app.vault.getMarkdownFiles().map((f) => ({
+        files: allMdFiles.map((f) => ({
           path: f.path,
           basename: f.basename,
           mtime: f.stat?.mtime,
         })),
         read: (f) => {
-          const file = this.app.vault.getMarkdownFiles().find((x) => x.path === f.path);
-          return file
-            ? this.app.vault.cachedRead(file)
-            : Promise.resolve("");
+          const file = fileByPath.get(f.path);
+          return file ? this.app.vault.cachedRead(file) : Promise.resolve("");
         },
         query,
         excludePaths: exclude,
-        limit: 3,
-        maxCharsPerNote: 1200,
+        limit: explicitVault ? 3 : 2,
+        maxCharsPerNote: explicitVault ? 1200 : 900,
       });
       if (!context) return "";
+      if (opts?.currentUserMsg) {
+        for (const p of paths) {
+          const f = fileByPath.get(p);
+          if (!f) continue;
+          try {
+            const content = await this.app.vault.cachedRead(f);
+            this.injectedVaultStamps.set(p, {
+              mtime: typeof f.stat?.mtime === "number" ? f.stat.mtime : 0,
+              length: content.length,
+              msg: opts.currentUserMsg,
+            });
+          } catch {
+            /* skip unreadable */
+          }
+        }
+      }
       this.setStatus(`${tRaw("ai.askQa.vaultRetrieved")}: ${paths.length}`, "idle");
       return context;
     } catch {
@@ -1526,26 +1644,32 @@ export class AiAskChat {
 
   /**
    * Optionally fetch web results and prepend them to the user payload.
-   * The model itself decides whether to search and what to look up
-   * (planner call) — the user never types a search query. Skipped when the
-   * toggle is off. Failures degrade to no context; set lastWebOutcome so the
-   * system prompt can phrase the web-access note correctly.
+   * Skips pre-turn planner & search when the request is a task/calendar/note/math/code
+   * command, contains an explicit URL, or explicitly calls for web/analysis tools.
+   * Failures degrade to no context; set lastWebOutcome so the system prompt can phrase
+   * the web-access note correctly.
    */
   private async gatherWebContext(
     text: string,
     signal?: AbortSignal,
     noteContext?: string,
     history?: string,
+    opts?: { vaultIntent?: boolean; explicitNoteContext?: boolean },
   ): Promise<string> {
     if (!this.webSearchOn) {
       this.lastWebOutcome = "off";
       return "";
     }
-    // In Analyst Mode or when the message already contains an explicit URL, let the agent's
-    // `analyze_sources` / `analyze_data` / `fetch_page` tools fetch and analyze that URL directly
-    // instead of running a redundant pre-turn keyword search.
-    const hasExplicitUrl = /https?:\/\/[^\s"'<>()[\]]+/i.test(text);
-    if (this.analystModeOn || hasExplicitUrl) {
+    // Skip pre-turn web search in Analyst Mode, on explicit URLs, or when the message is clearly
+    // a task/calendar/note/vault/math/code/tool-driven command that does not need pre-fetched web pages.
+    const safeNoteCtx = opts?.explicitNoteContext ? noteContext : "";
+    if (
+      this.analystModeOn ||
+      shouldSkipPreTurnWebSearch(text, {
+        vaultIntent: opts?.vaultIntent,
+        analystMode: this.analystModeOn,
+      })
+    ) {
       this.lastWebOutcome = "skipped";
       this.setStatus("");
       return "";
@@ -1554,7 +1678,7 @@ export class AiAskChat {
     this.setStatus(tRaw("ai.askQa.webPlanning"), "busy");
     let queries: string[] = [];
     try {
-      const plan = await this.planWebQueries(text, noteContext, history, signal);
+      const plan = await this.planWebQueries(text, safeNoteCtx, history, signal);
       if (plan && !plan.search) {
         // Model decided a live lookup would not help — skip silently
         this.lastWebOutcome = "skipped";
@@ -1569,7 +1693,7 @@ export class AiAskChat {
 
     if (queries.length === 0) {
       // Planner unavailable — heuristic keyword fallback
-      const q = buildSearchQuery(text, noteContext, history);
+      const q = buildSearchQuery(text, safeNoteCtx, history);
       if (!q) {
         this.lastWebOutcome = "skipped";
         this.setStatus("");
@@ -2159,21 +2283,33 @@ export class AiAskChat {
     });
 
     const list = card.createDiv({ cls: "ai-ask-plan-list" });
-    for (const edit of plan) {
+    plan.forEach((edit, idx) => {
       const item = list.createDiv({ cls: "ai-ask-plan-item" });
       const row = item.createDiv({ cls: "ai-ask-plan-item-row" });
       const nameBtn = row.createEl("button", {
         cls: "ai-ask-note-edit-chip",
-        attr: { type: "button", title: `${tRaw("ai.askQa.noteOpenHint")}: ${edit.path}` },
+        attr: {
+          type: "button",
+          title: `${tRaw("ai.askQa.planPreviewBtn")}: ${edit.path}`,
+        },
       });
       const baseName = edit.path.replace(/\.md$/i, "").split("/").pop() || edit.path;
       nameBtn.createSpan({ cls: "ai-ask-note-edit-name", text: baseName });
       const badge = formatDiffBadge(edit);
       if (badge) nameBtn.createSpan({ cls: "ai-ask-note-edit-diff", text: badge });
-      nameBtn.addEventListener("click", () => this.openEditedNote(edit.path));
+      nameBtn.addEventListener("click", () => this.openNoteEditPreview(msg, idx));
 
       if (edit.preview) {
-        item.createDiv({ cls: "ai-ask-plan-preview", text: edit.preview });
+        const previewLines = item.createDiv({ cls: "ai-ask-plan-preview" });
+        for (const line of edit.preview.split("\n")) {
+          const trimmed = line.trimStart();
+          const lineCls = trimmed.startsWith("+")
+            ? "ai-ask-plan-preview-line is-add"
+            : trimmed.startsWith("-") || trimmed.startsWith("−")
+              ? "ai-ask-plan-preview-line is-remove"
+              : "ai-ask-plan-preview-line";
+          previewLines.createDiv({ cls: lineCls, text: line });
+        }
       }
       if (edit.warnings.length > 0) {
         item.createDiv({
@@ -2181,9 +2317,18 @@ export class AiAskChat {
           text: `⚠ ${tRaw("ai.askQa.integrityWarn")}: ${edit.warnings.slice(0, 3).join("; ")}`,
         });
       }
-    }
+    });
 
     const actions = card.createDiv({ cls: "ai-ask-plan-actions" });
+    const previewBtn = actions.createEl("button", {
+      cls: "ai-sch-btn ai-sch-btn-ghost ai-ask-plan-preview-btn",
+      text: `👁 ${tRaw("ai.askQa.planPreviewBtn")}`,
+      attr: { type: "button" },
+    });
+    previewBtn.addEventListener("click", () => {
+      this.openNoteEditPreview(msg, 0);
+    });
+
     const applyBtn = actions.createEl("button", {
       cls: "ai-sch-btn ai-sch-btn-primary ai-ask-plan-apply",
       text: `✓ ${tRaw("ai.askQa.planApply")}`,
@@ -2202,14 +2347,43 @@ export class AiAskChat {
     });
   }
 
-  private async applyPendingPlanForMsg(msg: ChatMsg): Promise<void> {
-    if (this.isRunning) return;
+  private openNoteEditPreview(msg: ChatMsg, initialIndex = 0): void {
     const plan = this.pendingPlansByMsg.get(msg);
     if (!plan || plan.length === 0) return;
-    this.pendingPlansByMsg.delete(msg);
+    this.activePreviewModal?.close();
+    this.activePreviewModal = openNoteEditPreviewModal(this.app, {
+      edits: plan,
+      initialIndex,
+      onApply: async (editsToApply) => {
+        await this.applyPendingPlanForMsg(msg, editsToApply);
+      },
+      onCancel: () => {
+        this.cancelPendingPlanForMsg(msg);
+      },
+    });
+  }
+
+  private async applyPendingPlanForMsg(
+    msg: ChatMsg,
+    overridePlan?: ReadonlyArray<PendingNoteEdit>,
+  ): Promise<void> {
+    if (this.isRunning) return;
+    this.activePreviewModal?.close();
+    this.activePreviewModal = null;
+    const existingPlan = this.pendingPlansByMsg.get(msg);
+    if (!existingPlan || existingPlan.length === 0) return;
+    const plan = overridePlan && overridePlan.length > 0 ? overridePlan : existingPlan;
+    const appliedPaths = new Set(plan.map((p) => p.path));
+    const remaining = existingPlan.filter((p) => !appliedPaths.has(p.path));
+    if (remaining.length > 0) {
+      this.pendingPlansByMsg.set(msg, remaining);
+    } else {
+      this.pendingPlansByMsg.delete(msg);
+    }
 
     const res = await applyPendingNoteEdits(this.app, plan);
     this.injectedNoteStamps.clear();
+    this.injectedNoteMsgByPath.clear();
     if (res.applied.length > 0) {
       const existing = msg.noteEdits ?? [];
       msg.noteEdits = [
@@ -2248,6 +2422,8 @@ export class AiAskChat {
   }
 
   private cancelPendingPlanForMsg(msg: ChatMsg): void {
+    this.activePreviewModal?.close();
+    this.activePreviewModal = null;
     this.pendingPlansByMsg.delete(msg);
     new Notice(tRaw("ai.askQa.planCancelled"));
     this.renderMessages();
@@ -2498,9 +2674,10 @@ export class AiAskChat {
     }
   }
 
-  private async loadContext(): Promise<string> {
+  private async loadContext(opts?: { maxNoteChars?: number; currentUserMsg?: ChatMsg }): Promise<string> {
     const parts: string[] = [];
     let total = 0;
+    const maxNoteChars = opts?.maxNoteChars ?? MAX_CONTEXT_NOTE_CHARS;
 
     if (this.selection?.text) {
       const block = `### Selection (${this.selection.label || "editor"})\n${this.selection.text}\n`;
@@ -2519,11 +2696,15 @@ export class AiAskChat {
           content,
           mtime: file.stat?.mtime,
           alreadyInjected: this.injectedNoteStamps.get(file.path),
+          maxNoteChars,
         });
         if (total + res.text.length > MAX_CONTEXT_CHARS) break;
         parts.push(res.text);
         total += res.text.length;
         this.injectedNoteStamps.set(file.path, res.stamp);
+        if (opts?.currentUserMsg) {
+          this.injectedNoteMsgByPath.set(file.path, opts.currentUserMsg);
+        }
       } catch {
         /* skip unreadable */
       }
@@ -2626,6 +2807,8 @@ export class AiAskChat {
       const idx = Math.max(0, Math.min(this.pendingEditIndex, this.messages.length - 1));
       this.messages = this.messages.slice(0, idx);
       this.injectedNoteStamps.clear();
+      this.injectedNoteMsgByPath.clear();
+      this.injectedVaultStamps.clear();
       this.msgToolUndo = new WeakMap();
       this.pendingPlansByMsg = new WeakMap();
       this.messages.push({ role: "user", text: trimmed });
@@ -2665,7 +2848,8 @@ export class AiAskChat {
       new Notice(tRaw("ai.needOllama"));
       return;
     }
-    const text = this.messages[this.messages.length - 1]?.text ?? "";
+    const currentUserMsg = this.messages[this.messages.length - 1];
+    const text = currentUserMsg?.text ?? "";
     if (!text.trim()) return;
 
     this.isRunning = true;
@@ -2679,23 +2863,86 @@ export class AiAskChat {
     try {
       const toolsOn = opts.aiChatToolsEnabled !== false;
       const allEnabledTools = toolsOn ? filterEnabledTools(opts.aiChatDisabledTools) : [];
-      const isPureCasual = !this.analystModeOn && isCasualChatMessage(text);
+      const isPureCasual = !this.analystModeOn && isCasualOrSimpleQuery(text);
+      const explicitNoteContext = this.hasExplicitNoteContext();
+      const hasAttachedNotes = this.files.length > 0;
+      const priorMsgs = this.messages.slice(0, -1).filter((m) => m.text.trim());
 
-      const context = isPureCasual ? "" : await this.loadContext();
-      // Plain-text history is still needed for the web-search query context
-      const history = this.messages
-        .slice(0, -1)
-        .map((m) => `${m.role === "user" ? this.userLabel : this.aiLabel}: ${m.text}`)
-        .join("\n\n");
-      const webContext = isPureCasual
-        ? ((this.lastWebOutcome = "off"), "")
+      // Invalidate note/vault stamps whose carrying message fell out of the sliding history window,
+      // was compacted, or aged past the intact recent window in a trimmed conversation.
+      if (this.injectedNoteStamps.size > 0 || this.injectedVaultStamps.size > 0) {
+        const preRetention = buildChatHistoryMessagesWithMeta(priorMsgs, {
+          replayToolHistory: toolsOn && !isPureCasual,
+          keepRecentReasoning: this.thinkingOn,
+        }).retention;
+        const intactWindowStart = Math.max(0, priorMsgs.length - 4);
+        const isStampStale = (msg: ChatMsg): boolean => {
+          const idx = priorMsgs.indexOf(msg);
+          if (idx < 0) return true;
+          if (!preRetention.keptIndices.has(idx) || preRetention.compactedUserIndices.has(idx)) return true;
+          if (preRetention.wasTrimmed && idx < intactWindowStart) return true;
+          return false;
+        };
+        for (const [path, msg] of this.injectedNoteMsgByPath) {
+          if (isStampStale(msg)) {
+            this.injectedNoteStamps.delete(path);
+            this.injectedNoteMsgByPath.delete(path);
+          }
+        }
+        for (const [path, entry] of this.injectedVaultStamps) {
+          if (isStampStale(entry.msg)) {
+            this.injectedVaultStamps.delete(path);
+          }
+        }
+      }
+
+      const useNoteContext =
+        !isPureCasual &&
+        shouldUseAttachedNoteContext(text, {
+          explicitNoteContext,
+          hasAttachedNotes,
+          alreadyInjectedInChat: this.injectedNoteStamps.size > 0,
+        });
+      const context = useNoteContext
+        ? await this.loadContext({
+            maxNoteChars: explicitNoteContext ? MAX_CONTEXT_NOTE_CHARS : MAX_AUTO_NOTE_CHARS,
+            currentUserMsg,
+          })
+        : "";
+      const priorUserTexts = priorMsgs
+        .filter((m) => m.role === "user" && m.text.trim())
+        .map((m) => m.text);
+      const vaultIntent = hasExplicitVaultIntent(text);
+      const skipPreWeb =
+        isPureCasual ||
+        !this.webSearchOn ||
+        shouldSkipPreTurnWebSearch(text, {
+          vaultIntent,
+          analystMode: this.analystModeOn,
+        });
+      let recentHistoryForWeb = "";
+      if (!skipPreWeb) {
+        const tail = priorMsgs
+          .slice(-4)
+          .map((m) => `${m.role === "user" ? this.userLabel : this.aiLabel}: ${m.text}`)
+          .join("\n\n");
+        recentHistoryForWeb = tail.slice(-800);
+      }
+      const webContext = skipPreWeb
+        ? ((this.lastWebOutcome = this.webSearchOn && !isPureCasual ? "skipped" : "off"), "")
         : await this.gatherWebContext(
             text,
             this.abort.signal,
             context,
-            history,
+            recentHistoryForWeb,
+            { vaultIntent, explicitNoteContext },
           );
-      const vaultContext = isPureCasual ? "" : await this.gatherVaultContext(text, context);
+      const vaultContext = isPureCasual
+        ? ""
+        : await this.gatherVaultContext(text, context, {
+            explicitNoteContext,
+            currentUserMsg,
+          });
 
       const blocks: string[] = [];
       if (context) blocks.push(`Note context:\n${context}`);
@@ -2704,16 +2951,14 @@ export class AiAskChat {
       blocks.push(text);
       const userContent = blocks.join("\n\n");
 
-      const priorUserTexts = this.messages
-        .slice(0, -1)
-        .filter((m) => m.role === "user" && m.text.trim())
-        .map((m) => m.text);
       const selected =
         toolsOn && !isPureCasual
           ? selectToolsForTurn({
               userText: text,
               priorUserTexts,
-              hasAttachedNotes: this.files.length > 0,
+              hasAttachedNotes,
+              explicitNoteContext,
+              autoFollowedNote: hasAttachedNotes && !explicitNoteContext,
               webSearchOn: this.webSearchOn,
               vaultRetrieved: Boolean(vaultContext),
               disabledTools: opts.aiChatDisabledTools,
@@ -2749,16 +2994,29 @@ export class AiAskChat {
         analystMode: this.analystModeOn,
         webOutcome: webContext ? "ok" : this.lastWebOutcome,
         vaultRetrieved: Boolean(vaultContext),
+        userText: text,
+        activeGroups: selected.groups,
+        hasEnableTools: enabledTools.some((t) => t.name === "enable_tools"),
+        hasUpdatePlan: enabledTools.some((t) => t.name === "update_plan"),
+        hasNoteWriteTools: enabledTools.some(
+          (t) =>
+            t.name === "create_note" ||
+            t.name === "append_note" ||
+            t.name === "edit_note" ||
+            t.name === "replace_in_note",
+        ),
+        webToolsActive:
+          selected.groups.includes("web") || enabledTools.some((t) => t.name === "web_search"),
       });
 
-      // Prior turns travel as real role messages — including recent tool calls & results
-      // so follow-up messages ("работай бро", "собирай") retain what the agent already read/did.
+      // Prior turns travel as real role messages — bounded by a sliding window so long chats stay compact.
+      const historyBuild = buildChatHistoryMessagesWithMeta(priorMsgs, {
+        replayToolHistory: enabledTools.length > 0,
+        keepRecentReasoning: this.thinkingOn,
+      });
       const chatMessages: AiChatMessage[] = [
         { role: "system", content: systemPrompt },
-        ...buildChatHistoryMessages(
-          this.messages.slice(0, -1).filter((m) => m.text.trim()),
-          { replayToolHistory: enabledTools.length > 0 },
-        ),
+        ...historyBuild.messages,
         { role: "user", content: userContent },
       ];
 
@@ -2914,7 +3172,13 @@ export class AiAskChat {
         });
         scrollToBottom();
       };
-      const PLAN_NOTE_TOOLS = new Set(["create_note", "append_note", "edit_note", "replace_in_note"]);
+      const PLAN_NOTE_TOOLS = new Set([
+        "create_note",
+        "append_note",
+        "edit_note",
+        "replace_in_note",
+        "set_frontmatter",
+      ]);
       const renderLiveTools = () => {
         const host = ensureLiveToolsInLayout();
         if (!host) return;
@@ -3205,6 +3469,9 @@ export class AiAskChat {
       this.renderTokenCounter();
       this.mountSourceList();
       this.setStatus("");
+      if (agent.pendingEdits?.length && this.root?.isConnected) {
+        this.openNoteEditPreview(assistantMsg, 0);
+      }
     } catch (e) {
       // A killed request can surface as AbortError or as a plain network error
       // depending on which layer noticed first — trust the signal over the name.
@@ -3338,6 +3605,36 @@ export function formatAttachedNoteContext(opts: {
   };
 }
 
+/**
+ * Decide whether attached/open note content should be injected into the current turn.
+ * Never injects on small talk, simple math, or standalone task/calendar commands.
+ * Auto-followed background Obsidian tabs are injected only when the user explicitly refers
+ * to the note/file/text or continues a short follow-up on a note already used in this chat.
+ */
+export function shouldUseAttachedNoteContext(
+  text: string,
+  opts: {
+    explicitNoteContext: boolean;
+    hasAttachedNotes: boolean;
+    alreadyInjectedInChat?: boolean;
+  },
+): boolean {
+  if (!opts.hasAttachedNotes) return false;
+  const t = (text || "").trim();
+  if (!t) return false;
+  if (isCasualOrSimpleQuery(t)) return false;
+  if (isSelfContainedTaskOrCalendarCommand(t)) return false;
+  if (opts.explicitNoteContext) return true;
+  if (referencesOpenNote(t)) return true;
+  if (
+    opts.alreadyInjectedInChat &&
+    (t.length <= 64 || /^(?:а\s+|подробнее|детальнее|почему|как\s+именно|что\s+ещ[её]|продолжи|расскажи)/i.test(t))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function fmtStamp(): string {
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
@@ -3442,23 +3739,176 @@ function selectCompactToolTrace(
   return out;
 }
 
+export const MAX_HISTORY_TOTAL_CHARS = 14_000;
+export const MAX_RECENT_MSG_CHARS = 4_000;
+export const MAX_OLD_ASSISTANT_CHARS = 600;
+export const MAX_OLD_USER_CHARS = 1_000;
+export const MAX_TOOL_ARG_CHARS = 800;
+export const MAX_TOOL_ARGS_TOTAL_CHARS = 1_200;
+export const MAX_TOOL_HISTORY_CHARS = 4_000;
+
+export interface BuildChatHistoryOptions {
+  replayToolHistory: boolean;
+  maxRecentToolTurns?: number;
+  maxCallsPerTurn?: number;
+  maxTotalToolChars?: number;
+  /** Total character budget across all returned history messages (default: 14000). */
+  maxTotalHistoryChars?: number;
+  /** Number of most recent user→assistant turns kept in full (default: 2). */
+  keepRecentFullTurns?: number;
+  /** Character cap for older assistant replies outside `keepRecentFullTurns` (default: 600). */
+  maxOldAssistantChars?: number;
+  /** Character cap for older user messages outside `keepRecentFullTurns` (default: 1000). */
+  maxOldUserChars?: number;
+  /** Character cap for recent user/assistant messages (default: 4000). */
+  maxRecentMsgChars?: number;
+  /** Character cap per string arg value in replayed tool calls (default: 800). */
+  maxToolArgChars?: number;
+  /** Keep reasoning_content on the single latest replayed tool turn (default: true). */
+  keepRecentReasoning?: boolean;
+}
+
+export interface HistoryWindowRetention {
+  /** Original indices into `priorMessages` whose content survived into the built history. */
+  keptIndices: Set<number>;
+  /** Original indices of user messages whose text was shortened/compacted. */
+  compactedUserIndices: Set<number>;
+  /** True when history exceeded budget and older turns were dropped or shortened. */
+  wasTrimmed: boolean;
+  /** Total character size of returned history messages. */
+  totalChars: number;
+}
+
+export function compactHistoryText(text: string, maxChars: number, preserveTail: boolean): string {
+  const clean = text || "";
+  if (clean.length <= maxChars) return clean;
+  if (maxChars <= 80) return clean.slice(0, maxChars);
+  if (!preserveTail) {
+    const marker = "\n…[усечено]";
+    const headLen = Math.max(20, maxChars - marker.length);
+    return `${clean.slice(0, headLen).trimEnd()}${marker}`;
+  }
+  const marker = "\n…[ответ сокращён]\n";
+  if (maxChars <= marker.length + 60) {
+    return clean.slice(0, maxChars);
+  }
+  const usable = maxChars - marker.length;
+  const headLen = Math.max(20, Math.floor(usable * 0.72));
+  const tailLen = Math.max(20, usable - headLen);
+  return `${clean.slice(0, headLen).trimEnd()}${marker}${clean.slice(-tailLen).trimStart()}`;
+}
+
+/** Compact oversized tool-call argument values (e.g. full note edits or inline JSON datasets) before replay. */
+export function compactToolCallArgs(
+  args: Record<string, unknown>,
+  maxArgChars = MAX_TOOL_ARG_CHARS,
+): Record<string, unknown> {
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(args);
+  } catch {
+    return {};
+  }
+  if (serialized.length <= MAX_TOOL_ARGS_TOTAL_CHARS) return args;
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (typeof v === "string") {
+      out[k] =
+        v.length > maxArgChars
+          ? `${v.slice(0, maxArgChars)}…[truncated ${v.length} chars]`
+          : v;
+    } else if (Array.isArray(v)) {
+      if (JSON.stringify(v).length <= maxArgChars) {
+        out[k] = v;
+      } else {
+        out[k] = v.slice(0, 4).map((item) => {
+          if (typeof item === "string") {
+            return item.length > 160 ? `${item.slice(0, 160)}…` : item;
+          }
+          if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>;
+            const compactObj: Record<string, unknown> = {};
+            for (const [ik, iv] of Object.entries(rec)) {
+              compactObj[ik] = typeof iv === "string" && iv.length > 200 ? `${iv.slice(0, 200)}…` : iv;
+            }
+            return compactObj;
+          }
+          return item;
+        });
+      }
+    } else if (v && typeof v === "object") {
+      if (JSON.stringify(v).length <= maxArgChars) {
+        out[k] = v;
+      } else {
+        const rec = v as Record<string, unknown>;
+        const compactObj: Record<string, unknown> = {};
+        for (const [ik, iv] of Object.entries(rec)) {
+          compactObj[ik] = typeof iv === "string" && iv.length > 200 ? `${iv.slice(0, 200)}…` : iv;
+        }
+        out[k] = compactObj;
+      }
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+interface HistoryTurnGroup {
+  origIndices: number[];
+  role: "user" | "assistant";
+  messages: AiChatMessage[];
+  origChars: number;
+  chars: number;
+  isFirstUser: boolean;
+  isRecent: boolean;
+  userCompacted: boolean;
+  hasReplayedTools: boolean;
+}
+
+function messageListChars(msgs: ReadonlyArray<AiChatMessage>): number {
+  let total = 0;
+  for (const m of msgs) {
+    total += m.content?.length ?? 0;
+    if (m.reasoning_content) total += m.reasoning_content.length;
+    if (m.tool_calls?.length) {
+      for (const c of m.tool_calls) {
+        total += c.name.length + JSON.stringify(c.args ?? {}).length + 32;
+      }
+    }
+  }
+  return total;
+}
+
 /**
- * Reconstruct prior conversation turns as provider messages, replaying compact structured
- * tool_calls + role:"tool" outputs for the most recent assistant tool turns so
- * follow-up prompts retain note paths and edits without exploding token counts.
+ * Reconstruct prior conversation turns as provider messages using a bounded sliding
+ * window: compacts older replies, caps oversized tool args, drops old reasoning_content,
+ * preserves the initial user anchor + recent turns, and never breaks user/assistant/tool pairing.
  */
-export function buildChatHistoryMessages(
+export function buildChatHistoryMessagesWithMeta(
   priorMessages: ReadonlyArray<ChatMsg>,
-  opts: {
-    replayToolHistory: boolean;
-    maxRecentToolTurns?: number;
-    maxCallsPerTurn?: number;
-    maxTotalToolChars?: number;
-  },
-): AiChatMessage[] {
+  opts: BuildChatHistoryOptions,
+): { messages: AiChatMessage[]; retention: HistoryWindowRetention } {
   const maxRecent = Math.max(0, opts.maxRecentToolTurns ?? 2);
-  const maxCalls = Math.max(1, opts.maxCallsPerTurn ?? 6);
-  const maxTotalToolChars = Math.max(400, opts.maxTotalToolChars ?? 5500);
+  const maxCalls = Math.max(1, opts.maxCallsPerTurn ?? 5);
+  const maxTotalToolChars = Math.max(400, opts.maxTotalToolChars ?? MAX_TOOL_HISTORY_CHARS);
+  const maxTotalHistoryChars = Math.max(800, opts.maxTotalHistoryChars ?? MAX_HISTORY_TOTAL_CHARS);
+  const keepRecentFullTurns = Math.max(1, opts.keepRecentFullTurns ?? 2);
+  const maxOldAssistantChars = Math.max(200, opts.maxOldAssistantChars ?? MAX_OLD_ASSISTANT_CHARS);
+  const maxOldUserChars = Math.max(200, opts.maxOldUserChars ?? MAX_OLD_USER_CHARS);
+  const maxRecentMsgChars = Math.max(500, opts.maxRecentMsgChars ?? MAX_RECENT_MSG_CHARS);
+  const maxToolArgChars = Math.max(120, opts.maxToolArgChars ?? MAX_TOOL_ARG_CHARS);
+  const keepRecentReasoning = opts.keepRecentReasoning !== false;
+
+  const userIndices: number[] = [];
+  for (let i = 0; i < priorMessages.length; i++) {
+    if (priorMessages[i].role === "user") userIndices.push(i);
+  }
+  const recentStartIdx =
+    userIndices.length > keepRecentFullTurns
+      ? userIndices[userIndices.length - keepRecentFullTurns]
+      : 0;
 
   const toolTurnIndices: number[] = [];
   if (opts.replayToolHistory) {
@@ -3470,16 +3920,59 @@ export function buildChatHistoryMessages(
     }
   }
   const recentToolIndices = new Set(toolTurnIndices.slice(-maxRecent));
+  const latestToolTurnIdx = toolTurnIndices.length > 0 ? toolTurnIndices[toolTurnIndices.length - 1] : -1;
   let remainingToolBudget = maxTotalToolChars;
-  const out: AiChatMessage[] = [];
+
+  const groups: HistoryTurnGroup[] = [];
+  let seenFirstUser = false;
 
   for (let i = 0; i < priorMessages.length; i++) {
     const m = priorMessages[i];
     if (m.role === "user") {
-      out.push({ role: "user", content: m.text.slice(0, MAX_MSG_CHARS) });
+      const isRecent = i >= recentStartIdx;
+      const isFirstUser = !seenFirstUser;
+      seenFirstUser = true;
+      const cap = isRecent
+        ? maxRecentMsgChars
+        : isFirstUser
+          ? Math.min(maxOldUserChars + 400, 1400)
+          : maxOldUserChars;
+      const origText = m.text || "";
+      const content = compactHistoryText(origText, cap, false);
+      const userCompacted = content.length < origText.length;
+
+      // Strict Ollama/Jinja templates reject consecutive `user` messages — merge if needed.
+      const prev = groups[groups.length - 1];
+      if (prev && prev.role === "user") {
+        const mergedRaw = `${prev.messages[0].content}\n\n${origText}`;
+        const mergedCap = prev.isRecent ? maxRecentMsgChars : cap;
+        const mergedContent = compactHistoryText(mergedRaw, mergedCap, false);
+        prev.origIndices.push(i);
+        prev.messages = [{ role: "user", content: mergedContent }];
+        prev.origChars += origText.length;
+        prev.chars = mergedContent.length;
+        prev.isRecent = prev.isRecent || isRecent;
+        prev.userCompacted = true;
+      } else {
+        groups.push({
+          origIndices: [i],
+          role: "user",
+          messages: [{ role: "user", content }],
+          origChars: origText.length,
+          chars: content.length,
+          isFirstUser,
+          isRecent,
+          userCompacted,
+          hasReplayedTools: false,
+        });
+      }
       continue;
     }
 
+    // Skip orphan leading assistant messages so history always begins with role:"user".
+    if (groups.length === 0) continue;
+
+    const isRecent = i >= recentStartIdx;
     const effectiveAssistantText =
       m.text.trim() ||
       (m.tools?.length ? `[Выполнены инструменты: ${formatToolNamesSummary(m.tools)}]` : "");
@@ -3493,48 +3986,287 @@ export function buildChatHistoryMessages(
       const calls = compactSlice.map((entry, idx) => ({
         id: `${entry.id}_${i}_${idx}`,
         name: entry.name,
-        args: entry.args,
+        args: compactToolCallArgs(entry.args, maxToolArgChars),
       }));
+      // Keep reasoning_content only on the single latest tool turn (never on older turns).
       const compactReasoning =
-        m.reasoning_content !== undefined ? m.reasoning_content.slice(0, 600) : undefined;
-      out.push({
-        role: "assistant",
-        content: "",
-        ...(compactReasoning !== undefined ? { reasoning_content: compactReasoning } : {}),
-        tool_calls: calls,
-      });
+        keepRecentReasoning && i === latestToolTurnIdx && m.reasoning_content !== undefined
+          ? m.reasoning_content.slice(0, 600)
+          : undefined;
+      const turnMsgs: AiChatMessage[] = [
+        {
+          role: "assistant",
+          content: "",
+          ...(compactReasoning !== undefined ? { reasoning_content: compactReasoning } : {}),
+          tool_calls: calls,
+        },
+      ];
       for (let j = 0; j < compactSlice.length; j++) {
         remainingToolBudget = Math.max(0, remainingToolBudget - compactSlice[j].output.length);
-        out.push({
+        turnMsgs.push({
           role: "tool",
           tool_call_id: calls[j].id,
           name: calls[j].name,
           content: compactSlice[j].output,
         });
       }
-      out.push({
+      turnMsgs.push({
         role: "assistant",
-        content: effectiveAssistantText.slice(0, MAX_MSG_CHARS),
+        content: effectiveAssistantText.slice(0, maxRecentMsgChars),
         ...(compactReasoning !== undefined ? { reasoning_content: compactReasoning } : {}),
+      });
+      groups.push({
+        origIndices: [i],
+        role: "assistant",
+        messages: turnMsgs,
+        origChars: messageListChars(turnMsgs),
+        chars: messageListChars(turnMsgs),
+        isFirstUser: false,
+        isRecent: true,
+        userCompacted: false,
+        hasReplayedTools: true,
       });
       continue;
     }
 
-    const textContent = effectiveAssistantText.slice(0, MAX_MSG_CHARS);
+    const cap = isRecent ? maxRecentMsgChars : maxOldAssistantChars;
+    const textContent = compactHistoryText(effectiveAssistantText, cap, !isRecent);
     const contentWithOldTools =
       m.toolResults?.length && !recentToolIndices.has(i)
-        ? `${textContent}\n[Earlier tool summary: ${m.toolResults.slice(-6).join(" | ").slice(0, 600)}]`
+        ? `${textContent}\n[Earlier tool summary: ${m.toolResults.slice(-4).join(" | ").slice(0, 300)}]`
         : textContent;
-    out.push({
+    const turnMsgs: AiChatMessage[] = [{ role: "assistant", content: contentWithOldTools }];
+    groups.push({
+      origIndices: [i],
       role: "assistant",
-      content: contentWithOldTools,
-      ...(opts.replayToolHistory && m.reasoning_content !== undefined
-        ? { reasoning_content: m.reasoning_content.slice(0, 600) }
-        : {}),
+      messages: turnMsgs,
+      origChars: (m.text?.length ?? 0) + (m.toolResults?.length ? 300 : 0),
+      chars: contentWithOldTools.length,
+      isFirstUser: false,
+      isRecent,
+      userCompacted: false,
+      hasReplayedTools: false,
     });
   }
 
-  return out;
+  const calcTotal = (list: ReadonlyArray<HistoryTurnGroup>): number =>
+    list.reduce((sum, g) => sum + g.chars, 0);
+
+  let totalChars = calcTotal(groups);
+
+  // Step 1: tighten non-recent messages slightly before dropping any turns.
+  if (totalChars > maxTotalHistoryChars) {
+    const tightOldAssistant = Math.min(maxOldAssistantChars, 400);
+    const tightOldUser = Math.min(maxOldUserChars, 600);
+    for (const g of groups) {
+      if (g.isRecent) continue;
+      if (g.role === "assistant" && !g.hasReplayedTools) {
+        const cur = g.messages[0].content || "";
+        const compacted = compactHistoryText(cur, tightOldAssistant, true);
+        if (compacted.length < cur.length) {
+          g.messages = [{ role: "assistant", content: compacted }];
+          g.chars = compacted.length;
+        }
+      } else if (g.role === "user" && !g.isFirstUser) {
+        const cur = g.messages[0].content || "";
+        const compacted = compactHistoryText(cur, tightOldUser, false);
+        if (compacted.length < cur.length) {
+          g.messages = [{ role: "user", content: compacted }];
+          g.chars = compacted.length;
+          g.userCompacted = true;
+        }
+      }
+    }
+    totalChars = calcTotal(groups);
+  }
+
+  // Step 2: if still over budget, drop oldest middle turns while keeping first-user anchor + latest turns.
+  const BRIDGE_NOTE = "[Более ранние сообщения диалога опущены для экономии контекста]";
+  let selectedGroups: HistoryTurnGroup[] = groups;
+  let anchorKept = false;
+  let keptSuffixStart = 0;
+
+  if (totalChars > maxTotalHistoryChars && groups.length > 0) {
+    const hasFirstUserAnchor = groups[0].isFirstUser;
+    const anchorCap = Math.min(600, maxOldUserChars);
+    let anchorMsg: AiChatMessage[] | null = null;
+    let anchorChars = 0;
+    let anchorGroupCopy: HistoryTurnGroup | null = null;
+
+    if (hasFirstUserAnchor && groups.length >= 2) {
+      const rawAnchor = groups[0].messages[0].content || "";
+      const compactedAnchor = compactHistoryText(rawAnchor, anchorCap, false);
+      anchorMsg = [{ role: "user", content: compactedAnchor }];
+      anchorChars = compactedAnchor.length;
+      anchorGroupCopy = {
+        ...groups[0],
+        messages: anchorMsg,
+        origChars: groups[0].origChars,
+        chars: anchorChars,
+        userCompacted: groups[0].userCompacted || compactedAnchor.length < rawAnchor.length,
+      };
+    }
+
+    const bridgeCost = BRIDGE_NOTE.length;
+    const canAffordAnchorWithLatest =
+      Boolean(anchorGroupCopy) &&
+      anchorChars + bridgeCost + calcTotal(groups.slice(-2)) <= maxTotalHistoryChars;
+
+    const budgetLeft = maxTotalHistoryChars - (canAffordAnchorWithLatest ? anchorChars + bridgeCost : 0);
+    let startIdx = groups.length;
+    let used = 0;
+
+    // Always keep at least the last exchange (final user + assistant), then pull backwards whole turns.
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const g = groups[i];
+      const mustKeep = startIdx >= groups.length - 1 && g.role === "user" ? true : used === 0 || (i >= groups.length - 2);
+      if (mustKeep) {
+        used += g.chars;
+        startIdx = i;
+        continue;
+      }
+      if (g.isFirstUser && canAffordAnchorWithLatest) break;
+      if (used + g.chars <= budgetLeft) {
+        used += g.chars;
+        startIdx = i;
+      } else {
+        break;
+      }
+    }
+
+    // Align startIdx to a `user` boundary so history never begins with assistant/tool.
+    while (startIdx < groups.length && groups[startIdx].role !== "user") {
+      startIdx += 1;
+    }
+
+    if (startIdx < groups.length) {
+      const suffix = groups.slice(startIdx);
+      if (canAffordAnchorWithLatest && anchorGroupCopy && startIdx > 1) {
+        selectedGroups = [anchorGroupCopy, ...suffix];
+        anchorKept = true;
+        keptSuffixStart = 1; // suffix starts at index 1 in selectedGroups (after anchor)
+      } else {
+        selectedGroups = suffix;
+        anchorKept = false;
+        keptSuffixStart = 0;
+      }
+    } else if (anchorGroupCopy) {
+      selectedGroups = [anchorGroupCopy];
+    }
+
+    totalChars = calcTotal(selectedGroups) + (anchorKept ? bridgeCost : 0);
+  }
+
+  // Step 3: if recent turns alone still exceed budget, collapse older replayed tool turns & tighten recent text.
+  if (totalChars > maxTotalHistoryChars && selectedGroups.length > 0) {
+    // First collapse any replayed tool turns except the very last assistant message.
+    for (let i = 0; i < selectedGroups.length - 1; i++) {
+      const g = selectedGroups[i];
+      if (!g.hasReplayedTools) continue;
+      const lastMsg = g.messages[g.messages.length - 1];
+      const text = compactHistoryText(lastMsg?.content || "", 900, true);
+      const fallback = text || "[Предыдущие вызовы инструментов выполнены]";
+      g.messages = [{ role: "assistant", content: fallback }];
+      g.chars = fallback.length;
+      g.hasReplayedTools = false;
+    }
+    totalChars = calcTotal(selectedGroups) + (anchorKept ? BRIDGE_NOTE.length : 0);
+  }
+
+  if (totalChars > maxTotalHistoryChars && selectedGroups.length > 0) {
+    // Try compacting anchor tighter, or dropping anchor if recent turns alone exceed budget.
+    if (anchorKept) {
+      const anchor = selectedGroups[0];
+      const rawAnchor = anchor.messages[0]?.content || "";
+      const tighter = compactHistoryText(rawAnchor, 320, false);
+      const nextAnchorChars = tighter.length;
+      const restChars = totalChars - anchor.chars - BRIDGE_NOTE.length;
+      if (nextAnchorChars + BRIDGE_NOTE.length + restChars <= maxTotalHistoryChars) {
+        anchor.messages = [{ role: "user", content: tighter }];
+        anchor.chars = nextAnchorChars;
+        anchor.userCompacted = true;
+        totalChars = nextAnchorChars + BRIDGE_NOTE.length + restChars;
+      } else {
+        selectedGroups = selectedGroups.slice(1);
+        anchorKept = false;
+        keptSuffixStart = 0;
+        totalChars = calcTotal(selectedGroups);
+      }
+    }
+  }
+
+  if (totalChars > maxTotalHistoryChars && selectedGroups.length > 0) {
+    // Proportionally compact oversized non-tool recent messages (preserving the very last user turn).
+    const lastIdx = selectedGroups.length - 1;
+    const nonToolTextIndices: number[] = [];
+    let fixedChars = anchorKept ? BRIDGE_NOTE.length : 0;
+    for (let i = 0; i < selectedGroups.length; i++) {
+      const g = selectedGroups[i];
+      const isLastUser = i === lastIdx && g.role === "user";
+      if (!g.hasReplayedTools && !isLastUser) {
+        nonToolTextIndices.push(i);
+      } else {
+        fixedChars += g.chars;
+      }
+    }
+    if (nonToolTextIndices.length > 0) {
+      const perMsgBudget = Math.max(300, Math.floor((maxTotalHistoryChars - fixedChars) / nonToolTextIndices.length));
+      for (const idx of nonToolTextIndices) {
+        const g = selectedGroups[idx];
+        if (g.chars <= perMsgBudget) continue;
+        const raw = g.messages[0]?.content || "";
+        const compacted = compactHistoryText(raw, perMsgBudget, g.role === "assistant");
+        g.messages = [{ role: g.role, content: compacted }];
+        g.chars = compacted.length;
+        if (g.role === "user") g.userCompacted = true;
+      }
+      totalChars = calcTotal(selectedGroups) + (anchorKept ? BRIDGE_NOTE.length : 0);
+    }
+  }
+
+  // Assemble final provider message list + retention metadata.
+  const out: AiChatMessage[] = [];
+  const keptIndices = new Set<number>();
+  const compactedUserIndices = new Set<number>();
+  const wasTrimmed =
+    selectedGroups.length < groups.length ||
+    selectedGroups.some((g) => g.userCompacted || g.chars < g.origChars);
+
+  for (let i = 0; i < selectedGroups.length; i++) {
+    const g = selectedGroups[i];
+    if (i === keptSuffixStart && anchorKept) {
+      out.push({ role: "assistant", content: BRIDGE_NOTE });
+    }
+    for (const origIdx of g.origIndices) {
+      keptIndices.add(origIdx);
+      if (g.role === "user" && g.userCompacted) {
+        compactedUserIndices.add(origIdx);
+      }
+    }
+    out.push(...g.messages);
+  }
+
+  return {
+    messages: out,
+    retention: {
+      keptIndices,
+      compactedUserIndices,
+      wasTrimmed,
+      totalChars: messageListChars(out),
+    },
+  };
+}
+
+/**
+ * Reconstruct prior conversation turns as provider messages, replaying compact structured
+ * tool_calls + role:"tool" outputs for the most recent assistant tool turns so
+ * follow-up prompts retain note paths and edits without exploding token counts.
+ */
+export function buildChatHistoryMessages(
+  priorMessages: ReadonlyArray<ChatMsg>,
+  opts: BuildChatHistoryOptions,
+): AiChatMessage[] {
+  return buildChatHistoryMessagesWithMeta(priorMessages, opts).messages;
 }
 
 function clipTarget(raw: string, maxLen = 34): string {

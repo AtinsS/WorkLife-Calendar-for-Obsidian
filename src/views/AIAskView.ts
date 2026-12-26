@@ -35,7 +35,11 @@ export default class AIAskView extends ItemView {
   setAskContext(files?: TFile[], label?: string): void {
     this.pendingFiles = files ?? null;
     this.pendingLabel = label;
-    this.chat?.setContext(files, label);
+    this.chat?.setContext(
+      files,
+      label,
+      files && files.length > 0 ? { autoFollowed: false } : undefined,
+    );
   }
 
   /** Attach / clear the editor-selection chip. */
@@ -66,7 +70,7 @@ export default class AIAskView extends ItemView {
     this.pendingFiles = [file];
     this.pendingLabel = file.basename;
     // No explicit label: the chat derives one covering the pinned notes too.
-    this.chat?.setContext([file]);
+    this.chat?.setContext([file], undefined, { autoFollowed: true });
   }
 
   async onOpen(): Promise<void> {

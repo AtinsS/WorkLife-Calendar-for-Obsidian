@@ -511,6 +511,7 @@ export const defaultSettings = Object.freeze({
   tavilyApiKey: "",
   searxngUrl: "",
   aiVaultRetrieveEnabled: true,
+  aiPlanNoteEdits: true,
   aiSummaryEnabled: true,
   aiSubtasksEnabled: true,
   aiScheduleActionsEnabled: true,

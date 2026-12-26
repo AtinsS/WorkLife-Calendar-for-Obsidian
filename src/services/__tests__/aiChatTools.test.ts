@@ -159,10 +159,13 @@ describe("CHAT_TOOL_GROUPS / filterEnabledTools", () => {
     expect(isCasualChatMessage("Кто тебя создал?")).toBe(true);
     expect(isCasualChatMessage("Привет, создай задачу на завтра")).toBe(false);
 
-    // Open-ended non-casual prompt keeps full catalog without narrowing, and total schemas stay compact.
+    // Open-ended non-casual prompt narrows to just `enable_tools` instead of dumping all 41 schemas.
     const openTurn = selectToolsForTurn({ userText: "расскажи подробнее про эту концепцию" });
-    expect(openTurn.narrowed).toBe(false);
-    expect(openTurn.tools).toHaveLength(CHAT_TOOLS.length);
+    expect(openTurn.narrowed).toBe(true);
+    expect(openTurn.tools.map((t) => t.name)).toEqual(["enable_tools"]);
+    const forcedAll = selectToolsForTurn({ userText: "расскажи подробнее про эту концепцию", forceAll: true });
+    expect(forcedAll.narrowed).toBe(false);
+    expect(forcedAll.tools).toHaveLength(CHAT_TOOLS.length);
     expect(JSON.stringify(CHAT_TOOLS).length).toBeLessThan(20000);
 
     // expandToolsForGroups unlocks the requested group and drops enable_tools once complete.
@@ -171,6 +174,70 @@ describe("CHAT_TOOL_GROUPS / filterEnabledTools", () => {
     expect(expanded.addedNames).toContain("create_task");
     expect(expanded.nextTools.map((t) => t.name)).toContain("create_task");
     expect(ENABLE_TOOLS_DEFINITION.name).toBe("enable_tools");
+  });
+
+  it("avoids mixing unrelated groups (tasks vs planning, auto-open notes, math & general questions)", () => {
+    // Simple task command without calendar/meeting words selects ONLY tasks (+ enable_tools), not planning or update_plan.
+    const simpleTask = selectToolsForTurn({ userText: "добавь задачу на завтра" });
+    const simpleTaskNames = simpleTask.tools.map((t) => t.name);
+    expect(simpleTask.narrowed).toBe(true);
+    expect(simpleTaskNames).toContain("create_task");
+    expect(simpleTaskNames).toContain("enable_tools");
+    expect(simpleTaskNames).not.toContain("manage_events");
+    expect(simpleTaskNames).not.toContain("create_workout_plan");
+    expect(simpleTaskNames).not.toContain("update_plan");
+    expect(simpleTaskNames).not.toContain("read_note");
+
+    // Auto-open background note in Obsidian does NOT inject 19 note+vault tools into task or math prompts.
+    const tasksWithOpenNote = selectToolsForTurn({
+      userText: "что у меня в задачах",
+      hasAttachedNotes: true,
+      autoFollowedNote: true,
+      vaultRetrieved: true,
+    });
+    const tasksWithOpenNoteNames = tasksWithOpenNote.tools.map((t) => t.name);
+    expect(tasksWithOpenNoteNames).toContain("list_tasks");
+    expect(tasksWithOpenNoteNames).not.toContain("manage_events");
+    expect(tasksWithOpenNoteNames).not.toContain("read_note");
+    expect(tasksWithOpenNoteNames).not.toContain("list_folder");
+    expect(tasksWithOpenNoteNames).not.toContain("vault_stats");
+
+    const mathWithOpenNote = selectToolsForTurn({
+      userText: "сколько будет 2+2",
+      hasAttachedNotes: true,
+      autoFollowedNote: true,
+    });
+    expect(mathWithOpenNote.narrowed).toBe(true);
+    expect(mathWithOpenNote.tools).toHaveLength(0);
+
+    const regexQuestion = selectToolsForTurn({
+      userText: "как написать регулярку",
+      hasAttachedNotes: true,
+      autoFollowedNote: true,
+      priorUserTexts: ["добавь задачу на завтра"],
+    });
+    expect(regexQuestion.narrowed).toBe(true);
+    expect(regexQuestion.tools.map((t) => t.name)).toEqual(["enable_tools"]);
+
+    // Explicit reference to the open note grants compact note tools without dragging in vault (9) or analysis (2).
+    const editOpenNote = selectToolsForTurn({
+      userText: "допиши выводы в конец",
+      hasAttachedNotes: true,
+      autoFollowedNote: true,
+    });
+    const editOpenNoteNames = editOpenNote.tools.map((t) => t.name);
+    expect(editOpenNoteNames).toEqual(
+      expect.arrayContaining(["read_note", "append_note", "replace_in_note", "edit_note", "enable_tools"]),
+    );
+    expect(editOpenNoteNames).not.toContain("vault_stats");
+    expect(editOpenNoteNames).not.toContain("list_folder");
+    expect(editOpenNoteNames).not.toContain("analyze_sources");
+
+    // Date overview without explicit task word selects both tasks and planning.
+    const dayOverview = selectToolsForTurn({ userText: "что у меня сегодня?" });
+    const dayOverviewNames = dayOverview.tools.map((t) => t.name);
+    expect(dayOverviewNames).toContain("list_tasks");
+    expect(dayOverviewNames).toContain("manage_events");
   });
 
   it("detects MediaWiki base URLs and distills research evidence via subagent helper", async () => {

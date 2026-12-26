@@ -21,8 +21,10 @@ import {
   CHAT_TOOLS,
   executeChatTool,
   expandToolsForGroups,
+  isCreatorIdentityQuery,
   normalizePlanSteps,
   type ChatPlanStep,
+  type ChatToolGroupId,
   type PendingNoteEdit,
 } from "./aiChatTools";
 
@@ -156,6 +158,48 @@ export function resolveChatStyle(raw: string | undefined): ChatStyle {
 export const TOOLS_SYSTEM =
   "You have tools for tasks, calendar, kanban, vault notes, web browsing, and data analysis. Key rules: check list_tasks/get_day_load before scheduling; use replace_in_note for targeted edits; pass confirm:true for destructive deletes only on explicit user request; use fetch_pages for 2+ URLs and follow_links to open linked pages; use analyze_sources/analyze_data for deep analysis; call update_plan for 2+ step tasks (fill `action` and `result`). Do not claim a site is unreadable before calling fetch_page, follow_links, or analyze_sources. Use enable_tools if you need a tool group not currently offered.";
 
+const PLAN_NOTE_EDITS_SYSTEM =
+  "Plan → Apply mode is ON: when you call create_note, append_note, edit_note, or replace_in_note, changes are queued as an unapplied plan and are NOT saved to disk yet. Call those tools normally so the user gets an exact diff preview card with Apply and Cancel buttons, and in your reply clearly say that the proposed changes are ready for the user to click Apply (do not claim they are already saved).";
+
+export function buildToolsSystemPrompt(opts?: {
+  activeGroups?: readonly ChatToolGroupId[];
+  hasEnableTools?: boolean;
+  hasUpdatePlan?: boolean;
+}): string {
+  if (!opts?.activeGroups) return TOOLS_SYSTEM;
+  const groups = new Set(opts.activeGroups);
+  if (groups.size === 0) {
+    if (opts.hasEnableTools) {
+      return "Tool rules: answer directly unless you need external actions; if needed, call enable_tools with the required group id(s) (tasks, planning, notes, vault, web, analysis) and then proceed.";
+    }
+    return "";
+  }
+  const rules: string[] = [];
+  const needConfirmRule = groups.has("tasks") || groups.has("planning") || groups.has("notes");
+  if (groups.has("tasks") || groups.has("planning")) {
+    rules.push("check list_tasks/get_day_load before scheduling");
+  }
+  if (groups.has("notes")) {
+    rules.push("use replace_in_note for targeted note edits");
+  }
+  if (needConfirmRule) {
+    rules.push("pass confirm:true for destructive deletes only on explicit user request");
+  }
+  if (groups.has("web")) {
+    rules.push("use fetch_pages for 2+ URLs and follow_links for linked pages; never claim a site is unreadable before calling fetch_page");
+  }
+  if (groups.has("analysis")) {
+    rules.push("use analyze_sources/analyze_data for deep analysis");
+  }
+  if (opts.hasUpdatePlan) {
+    rules.push("call update_plan for 2+ step tasks (fill action and result)");
+  }
+  if (opts.hasEnableTools) {
+    rules.push("use enable_tools if you need a tool group not currently offered");
+  }
+  return rules.length > 0 ? `Tool rules: ${rules.join("; ")}.` : "";
+}
+
 export const DEFAULT_PLUGIN_NAME = "WorkLife Calendar";
 export const DEFAULT_PLUGIN_CREATOR = "AtinsS";
 export const DEFAULT_PLUGIN_CREATOR_URL = "https://github.com/AtinsS";
@@ -183,6 +227,16 @@ export interface ChatSystemPromptInput {
   webOutcome?: "off" | "skipped" | "empty" | "ok";
   /** Auto-retrieve already put relevant vault notes into the user payload. */
   vaultRetrieved?: boolean;
+  /** Current user message — when provided, verbose creator-identity rules are injected only on identity/creator queries. */
+  userText?: string;
+  /** Active tool group ids for this turn — used to emit only relevant tool rules. */
+  activeGroups?: readonly ChatToolGroupId[];
+  hasEnableTools?: boolean;
+  hasUpdatePlan?: boolean;
+  /** True when any note write tool (create/append/edit/replace) is offered on this turn. */
+  hasNoteWriteTools?: boolean;
+  /** True when web tools are active on this turn (used to phrase skipped pre-search cleanly). */
+  webToolsActive?: boolean;
 }
 
 /** Relative dates only resolve when the model knows today. */
@@ -218,14 +272,33 @@ export function buildChatSystemPrompt(input: ChatSystemPromptInput): string {
   const pluginName = (input.pluginName || DEFAULT_PLUGIN_NAME).trim();
   const authorName = (input.creatorName || DEFAULT_PLUGIN_CREATOR).trim();
   const authorUrl = (input.creatorUrl || DEFAULT_PLUGIN_CREATOR_URL).trim();
-  parts.push(
-    `Plugin & creator identity: you are the built-in AI assistant of the "${pluginName}" plugin for Obsidian. If the user asks who created you, who is your creator, who built you, or who made this plugin/assistant (e.g. «кто тебя создал?», «кто твой создатель?», «кто твой автор?», «кто сделал плагин?»), answer clearly in the user's language: «Создатель плагина ${authorName} — GitHub: ${authorUrl}» (adapt naturally to the user's language, and ALWAYS include both "${authorName}" and the exact link "${authorUrl}"). Do NOT claim you were created by OpenAI, Xiaomi, Anthropic, or Google. Only if the user specifically asks which underlying language model powers you (e.g. «какая у тебя модель / нейросеть?»), briefly note that model while still crediting "${authorName}" (${authorUrl}) as the plugin creator.`,
-  );
-  if (input.toolsOn) parts.push(TOOLS_SYSTEM);
-  if (input.toolsOn && input.planNoteEditsOn) {
+  const needFullCreatorIdentity =
+    input.userText === undefined || isCreatorIdentityQuery(input.userText);
+  if (needFullCreatorIdentity) {
     parts.push(
-      "Plan → Apply mode is ON: when you call create_note, append_note, edit_note, or replace_in_note, changes are queued as an unapplied plan and are NOT saved to disk yet. Call those tools normally so the user gets an exact diff preview card with Apply and Cancel buttons, and in your reply clearly say that the proposed changes are ready for the user to click Apply (do not claim they are already saved).",
+      `Plugin & creator identity: you are the built-in AI assistant of the "${pluginName}" plugin for Obsidian. If the user asks who created you, who is your creator, who built you, or who made this plugin/assistant (e.g. «кто тебя создал?», «кто твой создатель?», «кто твой автор?», «кто сделал плагин?»), answer clearly in the user's language: «Создатель плагина ${authorName} — GitHub: ${authorUrl}» (adapt naturally to the user's language, and ALWAYS include both "${authorName}" and the exact link "${authorUrl}"). Do NOT claim you were created by OpenAI, Xiaomi, Anthropic, or Google. Only if the user specifically asks which underlying language model powers you (e.g. «какая у тебя модель / нейросеть?»), briefly note that model while still crediting "${authorName}" (${authorUrl}) as the plugin creator.`,
     );
+  } else {
+    parts.push(
+      `You are the built-in AI assistant of "${pluginName}" by ${authorName} (${authorUrl}).`,
+    );
+  }
+  if (input.toolsOn) {
+    const toolRule = buildToolsSystemPrompt({
+      activeGroups: input.activeGroups,
+      hasEnableTools: input.hasEnableTools,
+      hasUpdatePlan: input.hasUpdatePlan,
+    });
+    if (toolRule) parts.push(toolRule);
+  }
+  if (
+    input.toolsOn &&
+    input.planNoteEditsOn &&
+    (input.activeGroups === undefined ||
+      input.activeGroups.includes("notes") ||
+      input.hasNoteWriteTools === true)
+  ) {
+    parts.push(PLAN_NOTE_EDITS_SYSTEM);
   }
   if (input.analystMode) {
     parts.push(
@@ -248,6 +321,15 @@ export function buildChatSystemPrompt(input: ChatSystemPromptInput): string {
   } else if (input.webSearchOn && input.webOutcome === "empty") {
     parts.push(
       "Web search was attempted for this question but returned no usable snippets. Answer from general knowledge and the note context. Do not invent citations. You may mention in one short phrase that live sources were unavailable — then move on and still help.",
+    );
+  } else if (
+    input.webSearchOn &&
+    input.webOutcome === "skipped" &&
+    input.toolsOn &&
+    (input.webToolsActive || input.activeGroups?.includes("web"))
+  ) {
+    parts.push(
+      "Web access is available via your web tools (web_search, fetch_page, fetch_pages, follow_links). Use them directly when needed; do not claim you lack internet access.",
     );
   }
   return parts.join("\n\n");
@@ -490,7 +572,18 @@ export function stripMalformedTextToolCall(text: string, toolDefs: AiToolDefinit
 function stripToolsInstructionFromSystemPrompt(messages: AiChatMessage[]): void {
   for (const m of messages) {
     if (m.role !== "system" || !m.content) continue;
-    const updated = m.content.replace(TOOLS_SYSTEM, "").replace(/\n{3,}/g, "\n\n").trim();
+    const updated = m.content
+      .split(/\n\n+/)
+      .filter((part) => {
+        const t = part.trim();
+        if (!t) return false;
+        if (t === TOOLS_SYSTEM) return false;
+        if (t.startsWith("Tool rules:")) return false;
+        if (t === PLAN_NOTE_EDITS_SYSTEM) return false;
+        return true;
+      })
+      .join("\n\n")
+      .trim();
     if (updated !== m.content) m.content = updated;
   }
 }
